@@ -1,0 +1,40 @@
+{
+  "exe": "{{ROOT}}/engines/strata-poly-rtx5050/strata-poly{{EXE}}",
+  "cwd": "{{ROOT}}/runtime",
+  "args": [
+    "--model", "{{ROOT}}/models/AD-Q4_K_M/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf",
+    "--serve",
+    "--loop-adapter", "{{ROOT}}/models/loop4hc-v30",
+    "--loop-passes", "3",
+    "--lora", "{{ROOT}}/models/pi-lora",
+    "--draft-model", "{{ROOT}}/models/mtp-1207/qwen4-mtp-1207-q4_0.gguf",
+    "--max-context", "131072",
+    "--threads", "10",
+    "--vram-reserve-mib", "256",
+    "--vram-pool",
+    "--ple-direct",
+    "--basinkv",
+    "--basinkv-index", "sphere",
+    "--basinkv-resident", "1024",
+    "--basinkv-kv-quant", "wht_int4",
+    "--defer-rank", "2",
+    "--prompt-batch", "2048",
+    "--stage-next", "1",
+    "--conversation-cache-mib", "4096",
+    "--expert-profile", "{{ROOT}}/runtime/qwen4-experts.prof"
+  ],
+  "tokenizer": "{{ROOT}}/tokenizer",
+  "model_name": "qwen4-35b-a3b",
+  "aliases": ["qwen4-35b-a3b", "Qwen4-35B-A3B"],
+  "vision": {
+    "exe": "{{ROOT}}/engines/polystrata-poly12/strata-vision{{EXE}}",
+    "mmproj": "{{ROOT}}/models/mmproj/mmproj-F16.gguf",
+    "model": "{{ROOT}}/models/AD-Q4_K_M/Qwen4-35B-A3B-Uncensored-AD-Q4_K_M.gguf",
+    "gpu": false,
+    "threads": 6,
+    "max_tokens": 512,
+    "elastic": true
+  },
+  "host": "127.0.0.1",
+  "port": 8080
+}

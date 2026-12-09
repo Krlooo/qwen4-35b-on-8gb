@@ -1,0 +1,36 @@
+{
+  "exe": "{{ROOT}}/engines/polystrata-poly12/strata-poly{{EXE}}",
+  "cwd": "{{ROOT}}/runtime",
+  "args": [
+    "--model", "{{ROOT}}/models/UD-IQ4_XS/Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf",
+    "--serve",
+    "--dflash2", "{{ROOT}}/models/dflash2-qwen4",
+    "--draft-head-q4",
+    "--draft-vocab", "65536",
+    "--max-context", "409600",
+    "--threads", "6",
+    "--vram-reserve-mib", "256",
+    "--vram-pool",
+    "--ple-direct",
+    "--basinkv",
+    "--basinkv-index", "sphere",
+    "--basinkv-resident", "1024",
+    "--basinkv-kv-quant", "wht_int4",
+    "--defer-rank", "2",
+    "--expert-profile", "{{ROOT}}/runtime/qwen4-experts.prof"
+  ],
+  "tokenizer": "{{ROOT}}/tokenizer",
+  "model_name": "qwen4-35b-a3b",
+  "aliases": ["qwen4-35b-a3b", "Qwen4-35B-A3B"],
+  "vision": {
+    "exe": "{{ROOT}}/engines/polystrata-poly12/strata-vision{{EXE}}",
+    "mmproj": "{{ROOT}}/models/mmproj/mmproj-F16.gguf",
+    "model": "{{ROOT}}/models/UD-IQ4_XS/Qwen4-35B-A3B-abliterated-UD-IQ4_XS-00001-of-00002.gguf",
+    "gpu": false,
+    "threads": 6,
+    "max_tokens": 512,
+    "elastic": true
+  },
+  "host": "127.0.0.1",
+  "port": 8080
+}

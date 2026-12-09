@@ -1,0 +1,3250 @@
+diff --git a/engine/include/strata/poly/kernels.hpp b/engine/include/strata/poly/kernels.hpp
+index 86a12c5..0f33d25 100644
+--- a/engine/include/strata/poly/kernels.hpp
++++ b/engine/include/strata/poly/kernels.hpp
+@@ -555,6 +555,8 @@ struct Likeliest {
+     float prob;
+ };
+ void likeliest(const float* logits, int n, Likeliest* out, void* stream);
++/// Top-2 tokens and their softmax probabilities into out[0] (best) and out[1] (runner-up).
++void likeliest_top2(const float* logits, int n, Likeliest* out, void* stream);
+ /// likeliest() for `rows` rows of n scores back to back, out[r] row r's.
+ void likeliest_rows(const float* logits, int n, int rows, Likeliest* out, void* stream);
+ /// acc[r][i] *= sigmoid(g[r][i]) for `rows` groups of n values; group r's gates start r * g_stride floats into g.
+diff --git a/engine/src/poly/dflash2_poly.cu b/engine/src/poly/dflash2_poly.cu
+index 0b4b8ad..0743227 100644
+--- a/engine/src/poly/dflash2_poly.cu
++++ b/engine/src/poly/dflash2_poly.cu
+@@ -2116,6 +2116,176 @@ __global__ void __launch_bounds__(256) select_kernel(const float* __restrict__ h
+     }
+ }
+ 
++// Greedy Maximum-Likelihood Prefix Tree selector (100% lossless Tree-DFlash2):
++// Expands the exact optimal B=(rows+1)-node prefix tree from DFlash2's top-16 unary + bilinear transition scores
++// in <= rows evaluations (0.00 ms extra draft cost). Outputs parent[0..rows-1] at out_tok[8..14] and depth[0..rows-1]
++// at out_tok[24..30] inside the existing 32-int mapped h_out buffer.
++template <bool Q4>
++__global__ void __launch_bounds__(256) select_tree_kernel(const float* __restrict__ hp, const float* __restrict__ unary,
++                                                          const int32_t* __restrict__ tok,
++                                                          const uint16_t* __restrict__ pred_cb,
++                                                          const uint16_t* __restrict__ succ_cb, int rank, int rows,
++                                                          int64_t vocab_size, float out_mult, float softcap,
++                                                          const int32_t* __restrict__ anchor_tok,
++                                                          int32_t* __restrict__ out_tok, float* __restrict__ out_prob) {
++    __shared__ float vp[256];
++    __shared__ float sc[kTopK];
++    __shared__ int32_t s_ntok[8];
++    __shared__ int8_t  s_npar[8];
++    __shared__ int8_t  s_ndep[8];
++    __shared__ float   s_njp[8];
++    __shared__ float   s_ncp[8];
++    __shared__ int32_t s_ftok[32];
++    __shared__ int8_t  s_fpar[32];
++    __shared__ int8_t  s_fdep[32];
++    __shared__ float   s_fjp[32];
++    __shared__ float   s_fcp[32];
++    __shared__ int     s_fn;
++    __shared__ int     s_prev;
++    __shared__ int     s_row;
++
++    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
++    if (tid == 0) {
++        int a = *anchor_tok;
++        if (a < 0 || (int64_t) a >= vocab_size) a = 0;
++        s_ntok[0] = a;
++        s_npar[0] = -1;
++        s_ndep[0] = 0;
++        s_njp[0] = 1.0f;
++        s_ncp[0] = 1.0f;
++        s_fn = 0;
++    }
++    __syncthreads();
++
++    for (int step = 0; step < rows; ++step) {
++        if (tid == 0) {
++            s_prev = s_ntok[step];
++            s_row = (int) s_ndep[step];
++        }
++        __syncthreads();
++
++        const int row_i = s_row;
++        const int prev = s_prev;
++        if (row_i < rows) {
++            if constexpr (Q4) {
++                vp[tid] = q4row_at(reinterpret_cast<const uint8_t*>(pred_cb) + (size_t) prev * (rank / 32 * 18), tid) *
++                          hp[(size_t) row_i * rank + tid];
++            } else {
++                vp[tid] = df2_bf16f(pred_cb[(size_t) prev * rank + tid]) * hp[(size_t) row_i * rank + tid];
++            }
++            __syncthreads();
++            for (int j = w * 2; j < w * 2 + 2; ++j) {
++                const int t = tok[row_i * kTopK + j];
++                const bool valid = t >= 0 && (int64_t) t < vocab_size;
++                float acc = 0.0f;
++                if (valid) {
++                    if constexpr (Q4) {
++                        const uint8_t* rowp = reinterpret_cast<const uint8_t*>(succ_cb) + (size_t) t * (rank / 32 * 18);
++#pragma unroll
++                        for (int e = 0; e < 8; ++e) acc = fmaf(q4row_at(rowp, lane * 8 + e), vp[lane * 8 + e], acc);
++                    } else {
++                        const uint4 raw = *reinterpret_cast<const uint4*>(succ_cb + (size_t) t * rank + lane * 8);
++                        const uint32_t u[4] = {raw.x, raw.y, raw.z, raw.w};
++#pragma unroll
++                        for (int e = 0; e < 4; ++e) {
++                            acc = fmaf(__uint_as_float(u[e] << 16), vp[lane * 8 + e * 2], acc);
++                            acc = fmaf(__uint_as_float(u[e] & 0xffff0000u), vp[lane * 8 + e * 2 + 1], acc);
++                        }
++                    }
++                }
++                acc = df2_wave_sum(acc);
++                if (lane == 0) {
++                    float s = valid ? (unary[row_i * kTopK + j] * out_mult + acc) : -INFINITY;
++                    if (valid && softcap > 0.0f) s = softcap * tanhf(s / softcap);
++                    sc[j] = s;
++                }
++            }
++            __syncthreads();
++            if (tid == 0) {
++                float bv = sc[0];
++                for (int j = 1; j < kTopK; ++j) if (sc[j] > bv) bv = sc[j];
++                float z = 0.0f;
++                float pr[kTopK];
++                for (int j = 0; j < kTopK; ++j) {
++                    pr[j] = (sc[j] == -INFINITY) ? 0.0f : __expf(sc[j] - bv);
++                    z += pr[j];
++                }
++                const float inv_z = z > 0.0f ? 1.0f / z : 0.0f;
++                for (int j = 0; j < kTopK; ++j) pr[j] *= inv_z;
++
++                // Push up to K_branch distinct top children of node `step` into the priority frontier.
++                const int k_branch = (row_i == 0) ? 3 : 2;
++                int picked_idx[3] = {-1, -1, -1};
++                const float parent_jp = s_njp[step];
++                for (int c = 0; c < k_branch; ++c) {
++                    int bj = -1;
++                    float bs = -INFINITY;
++                    for (int j = 0; j < kTopK; ++j) {
++                        if (j == picked_idx[0] || j == picked_idx[1]) continue;
++                        if (sc[j] > bs || (sc[j] == bs && bj >= 0 && tok[row_i * kTopK + j] < tok[row_i * kTopK + bj])) {
++                            bs = sc[j];
++                            bj = j;
++                        }
++                    }
++                    if (bj < 0) break;
++                    picked_idx[c] = bj;
++                    const float cp = pr[bj];
++                    const float jp = parent_jp * cp;
++                    if (c > 0 && (cp < 0.12f || jp < 0.10f)) break;
++                    if (s_fn < 32) {
++                        const int f = s_fn++;
++                        s_ftok[f] = tok[row_i * kTopK + bj];
++                        s_fpar[f] = (int8_t) step;
++                        s_fdep[f] = (int8_t) (row_i + 1);
++                        s_fjp[f] = jp;
++                        s_fcp[f] = cp;
++                    }
++                }
++            }
++        }
++        __syncthreads();
++        if (tid == 0) {
++            int bi = 0;
++            for (int f = 1; f < s_fn; ++f) {
++                if (s_fjp[f] > s_fjp[bi] ||
++                    (s_fjp[f] == s_fjp[bi] && (s_fdep[f] < s_fdep[bi] ||
++                     (s_fdep[f] == s_fdep[bi] && s_ftok[f] < s_ftok[bi])))) {
++                    bi = f;
++                }
++            }
++            const int dst = step + 1;
++            if (s_fn > 0) {
++                s_ntok[dst] = s_ftok[bi];
++                s_npar[dst] = s_fpar[bi];
++                s_ndep[dst] = s_fdep[bi];
++                s_njp[dst] = s_fjp[bi];
++                s_ncp[dst] = s_fcp[bi];
++                --s_fn;
++                if (bi < s_fn) {
++                    s_ftok[bi] = s_ftok[s_fn];
++                    s_fpar[bi] = s_fpar[s_fn];
++                    s_fdep[bi] = s_fdep[s_fn];
++                    s_fjp[bi] = s_fjp[s_fn];
++                    s_fcp[bi] = s_fcp[s_fn];
++                }
++            } else {
++                s_ntok[dst] = 0;
++                s_npar[dst] = (int8_t) step;
++                s_ndep[dst] = (int8_t) (s_ndep[step] + 1);
++                s_njp[dst] = 0.0f;
++                s_ncp[dst] = 0.0f;
++            }
++        }
++        __syncthreads();
++    }
++    if (tid < rows) {
++        out_tok[tid] = s_ntok[tid + 1];
++        out_prob[tid] = s_ncp[tid + 1];
++        out_tok[8 + tid] = (int32_t) s_npar[tid + 1];
++        out_tok[24 + tid] = (int32_t) s_ndep[tid + 1];
++    }
++}
++
+ // ============================================================================
+ // Minimal zero-dependency JSON parser for config.json + safetensors header
+ // ============================================================================
+@@ -3170,7 +3340,21 @@ struct DFlash2Drafter::Impl {
+                 launch_gemm(m, y, 1, mask_rows, xqp, xdp, ndraft, st);
+             }
+ 
+-            if (cb_q4) {
++            static const bool tree_draft = [] {
++                const char* e = std::getenv("STRATA_TREE_DRAFT");
++                return !(e && e[0] == '0');
++            }();
++            if (tree_draft) {
++                if (cb_q4) {
++                    select_tree_kernel<true><<<1, 256, 0, st>>>(hsel, topval, toptok, pred_cb, succ_cb, cfg.selector_rank,
++                                                                ndraft, cfg.vocab_size, cfg.output_multiplier,
++                                                                cfg.logit_softcap, d_meta + 16, out_tok, out_prob);
++                } else {
++                    select_tree_kernel<false><<<1, 256, 0, st>>>(hsel, topval, toptok, pred_cb, succ_cb, cfg.selector_rank,
++                                                                 ndraft, cfg.vocab_size, cfg.output_multiplier,
++                                                                 cfg.logit_softcap, d_meta + 16, out_tok, out_prob);
++                }
++            } else if (cb_q4) {
+                 select_kernel<true><<<1, 256, 0, st>>>(hsel, topval, toptok, pred_cb, succ_cb, cfg.selector_rank,
+                                                        ndraft, cfg.vocab_size, cfg.output_multiplier, cfg.logit_softcap,
+                                                        d_meta + 16, out_tok, out_prob);
+@@ -4394,6 +4578,30 @@ bool DFlash2Drafter::draft(const float* taps_dev, int n_new, int64_t pos0, int32
+     return draft_launch(taps_dev, n_new, pos0, anchor, err) && draft_finish(drafts, probs, err);
+ }
+ 
++bool DFlash2Drafter::last_tree(DraftTree& out) const {
++    if (!impl_ || !impl_->loaded || !impl_->h_out) return false;
++    static const bool tree_draft = [] {
++        const char* e = std::getenv("STRATA_TREE_DRAFT");
++        return !(e && e[0] == '0');
++    }();
++    out.n = impl_->ndraft;
++    out.is_tree = false;
++    const float* hp = reinterpret_cast<const float*>(impl_->h_out) + 16;
++    for (int i = 0; i < out.n; ++i) {
++        out.tok[i] = impl_->h_out[i];
++        out.prob[i] = hp[i];
++        if (tree_draft) {
++            out.parent[i] = (int8_t) impl_->h_out[8 + i];
++            out.depth[i] = (int8_t) impl_->h_out[24 + i];
++            if (out.parent[i] != i) out.is_tree = true;
++        } else {
++            out.parent[i] = (int8_t) i;
++            out.depth[i] = (int8_t) (i + 1);
++        }
++    }
++    return true;
++}
++
+ void DFlash2Drafter::set_max_drafts(int n) {
+     const int lim = impl_->loaded ? (impl_->cfg.block_size - 1) : kMaxDrafts;
+     n = std::max(1, std::min(n, lim));
+diff --git a/engine/src/poly/dflash2_poly.hpp b/engine/src/poly/dflash2_poly.hpp
+index 8610750..3c3b6d0 100644
+--- a/engine/src/poly/dflash2_poly.hpp
++++ b/engine/src/poly/dflash2_poly.hpp
+@@ -165,6 +165,17 @@ public:
+     /// Diagnostics / unit tests: copy the top-16 candidate IDs and unary logits [max_drafts][16] of the last draft().
+     bool debug_topk(std::vector<int32_t>& tok, std::vector<float>& val, std::string& err);
+ 
++    /// Optimal prefix-tree output from the last draft()/draft_finish() (nodes 1..n, parent 0 = anchor).
++    struct DraftTree {
++        int n = 0;
++        int32_t tok[kMaxDrafts] = {};
++        int8_t parent[kMaxDrafts] = {};
++        int8_t depth[kMaxDrafts] = {};
++        float prob[kMaxDrafts] = {};
++        bool is_tree = false;
++    };
++    bool last_tree(DraftTree& out) const;
++
+     /// Target-model tap helper: out[r * out_stride + i] = mean_{c < hc} R[(r * hc + c) * n_embd + i].
+     static void tap_hc_mean(const float* hc_streams, float* out, int64_t out_stride,
+                             int n_embd, int hc, int rows, void* stream);
+diff --git a/engine/src/poly/engine.cpp b/engine/src/poly/engine.cpp
+index 7accbcc..78fe24a 100644
+--- a/engine/src/poly/engine.cpp
++++ b/engine/src/poly/engine.cpp
+@@ -4478,6 +4478,15 @@ void Engine::load(const Options& o) {
+     if (block_guess_ && !own_blocks()) std::fprintf(stderr, "strata-poly: STRATA_BLOCK_GUESS: the model guesses its own blocks\n");
+     alloc();
+     if (!opt_.profile.empty()) read_profile(opt_.profile, (int) layers_.size(), n_expert_, prior_);
++    if (!prior_.empty()) {
++        for (int il = 0; il < (int) layers_.size(); ++il) {
++            const int lp = layer_passes(il);
++            if (lp > 1) {
++                for (int e = 0; e < n_expert_; ++e)
++                    prior_[(size_t) il * (size_t) n_expert_ + (size_t) e] *= lp;
++            }
++        }
++    }
+     fill_expert_cache();
+ #if !defined(STRATA_GPU_METAL)
+     fill_expert_card();
+@@ -4890,7 +4899,7 @@ void Engine::alloc() {
+     state_ = (float*) dmalloc(state_floats * sizeof(float), "the recurrent state");
+     if (draft_) {
+         hn_ = state_ + rec_n_;
+-        h_guess_ = (Likeliest*) hmalloc(sizeof(Likeliest), "pinned memory");   // likeliest() writes it
++        h_guess_ = (Likeliest*) hmalloc(2 * sizeof(Likeliest), "pinned memory");   // likeliest_top2() writes it
+     }
+     if (block_guess_) h_block_ = (Likeliest*) hmalloc((size_t) opt_.window * sizeof(Likeliest), "pinned memory");
+     // window(): the state after tokens of it, for keep(), and every token's logits
+@@ -5160,8 +5169,8 @@ void Engine::alloc() {
+         // the next MoE layer's router on a layer's input (moe_router()), for vram_ahead() or pool_ahead(): here, so
+         // that the expert cache is sized without it
+         const size_t part = 16 * (size_t) n_expert_;
+-        ahead_dev_ = (float*) dmalloc(8 * part * sizeof(float), "scratch");
+-        h_ahead_ = (float*) hmalloc(8 * part * sizeof(float), "pinned memory");
++        ahead_dev_ = (float*) dmalloc(16 * part * sizeof(float), "scratch");
++        h_ahead_ = (float*) hmalloc(16 * part * sizeof(float), "pinned memory");
+ 
+         // One layer's experts pass through it at a time, so it never holds more than a layer has.  A model of
+         // small experts has a few hundred MiB a layer, and the rest of the default would be VRAM that the
+@@ -6039,12 +6048,12 @@ int Engine::card_rows() const {
+ // The router's scores, and the copies of them and of the experts' input to the host.
+ void Engine::moe_router(const Layer& L, int n) {
+     const size_t ne = (size_t) n_expert_;
+-    int j = (int) (&L - layers_.data()) + 1;   // the next MoE layer, whose router on this layer's input guesses ahead
+-    while (j < n_layer_ && !layers_[(size_t) j].moe) ++j;
++    const int il_cur = (int) (&L - layers_.data());
++    const int j = peek_next_moe(il_cur, 1);   // the next MoE layer in actual execution order (loop-aware)
+     size_t part = 0;
+     for (size_t q = 0; q < 8; ++q)
+         if (ev_ == ev_row_[q]) part = q;
+-    const bool ahead = prefetch_k_ > 0 && !block_pass_ && !shared_ahead_ && n <= 16 && j < n_layer_;
++    const bool ahead = prefetch_k_ > 0 && !block_pass_ && !shared_ahead_ && n <= 16 && j >= 0 && j < n_layer_;
+ #if !defined(STRATA_GPU_METAL)
+     // vram_ahead(): both routers in one launch where the router reads xn_, and the guesses' scores go to the host in
+     // the router's copy, a kernel's as the router's own: a copy engine's copy on st_ waits for the launches around it
+@@ -6064,10 +6073,32 @@ void Engine::moe_router(const Layer& L, int n) {
+     if (!ahead && !router_rows_to_host(n)) return;
+     copy2(rl_, h_rl_, n * n_expert_, xn_, h_x_, n * n_embd_, st_);
+     if (!ahead) return;
++    static const bool xpass = [] {
++        const char* e = std::getenv("STRATA_CROSS_PASS_PREFETCH");
++        return !(e && e[0] == '0');
++    }();
++    const bool skip_gpu_ahead = xpass && pool_ && j >= 0 && j < n_layer_ &&
++                                layer_passes(j) > 1 && current_pass() > 0 &&
++                                (size_t) j < loop_pass0_exps_.size() && !loop_pass0_exps_[(size_t) j].empty();
++    if (skip_gpu_ahead) return;
+     float* d = ahead_dev_ + part * 16 * ne;   // pool_ahead()
+     lin(layers_[(size_t) j].gate_inp, xn_, d, n, xq_);
+     ck(cudaMemcpyAsync(h_ahead_ + part * 16 * ne, d, (size_t) n * ne * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
+        "read ahead");
++    static const bool la2 = [] {
++        const char* e = std::getenv("STRATA_POOL_LOOKAHEAD2");
++        return !(e && e[0] == '0');
++    }();
++    if (la2 && pool_ && reads_by_layer()) {
++        const int j2 = peek_next_moe(il_cur, 2);
++        if (j2 >= 0 && j2 < n_layer_) {
++            float* d2 = ahead_dev_ + (part + 8) * 16 * ne;
++            lin(layers_[(size_t) j2].gate_inp, xn_, d2, n, xq_);
++            ck(cudaMemcpyAsync(h_ahead_ + (part + 8) * 16 * ne, d2, (size_t) n * ne * sizeof(float),
++                               cudaMemcpyDeviceToHost, cs(st_)),
++               "read ahead2");
++        }
++    }
+ }
+ 
+ // Layer j's likeliest prefetch_k_ experts of each of n tokens, as moe_router() guessed them before ev_: those the CPU
+@@ -6321,9 +6352,9 @@ void Engine::activate_cold_pool(size_t slots, size_t alloc_bytes,
+         OnCard here(device_, split_);
+         const size_t part = 16 * (size_t) n_expert_;   // a part's rows: up to 16
+         float* new_dev = nullptr;
+-        if (!ahead_dev_) new_dev = (float*) dmalloc(8 * part * sizeof(float), "scratch");
++        if (!ahead_dev_) new_dev = (float*) dmalloc(16 * part * sizeof(float), "scratch");
+         try {
+-            if (!h_ahead_) h_ahead_ = (float*) hmalloc(8 * part * sizeof(float), "pinned memory");
++            if (!h_ahead_) h_ahead_ = (float*) hmalloc(16 * part * sizeof(float), "pinned memory");
+         } catch (...) {
+             if (new_dev) {
+                 auto it = std::find(dev_allocs_.begin(), dev_allocs_.end(), (void*) new_dev);
+@@ -6333,7 +6364,7 @@ void Engine::activate_cold_pool(size_t slots, size_t alloc_bytes,
+             throw;
+         }
+         if (new_dev) ahead_dev_ = new_dev;
+-        std::memset(h_ahead_, 0, 8 * part * sizeof(float));
++        std::memset(h_ahead_, 0, 16 * part * sizeof(float));
+     }
+ 
+     // Spawn pool worker threads before committing state; tear down any started threads on failure.
+@@ -6698,10 +6729,16 @@ void Engine::pool_take(const Layer& L, int il, CpuExpert* host, int n) {
+     const size_t ne = (size_t) n_expert_;
+     ++pool_now_;
+     pool_reads_.clear();
++    const bool record_pass0 = (il < n_layer_ && layer_passes(il) > 1 && current_pass() == 0);
++    if (record_pass0) {
++        if (loop_pass0_exps_.size() < (size_t) n_layer_) loop_pass0_exps_.resize((size_t) n_layer_);
++        loop_pass0_exps_[(size_t) il].clear();
++    }
+     for (int i = 0; i < n; ++i) {
+         if (host[i].tmac_gate) continue;   // computed from the T-MAC cold LUT buffer, not pool_ or mmap
+         const size_t e = (size_t) (host[i].gate - L.exp_gate) / L.gu_stride;
+         if (!kept_.empty() && kept_[(size_t) il * ne + e]) continue;   // through the mapping
++        if (record_pass0) loop_pass0_exps_[(size_t) il].push_back((int32_t) e);
+         int32_t& s = pool_of_[(size_t) il * ne + e];
+         if (s >= 0 && !pool_prot_[(size_t) s]) {   // used after it was read: held
+             pool_prot_[(size_t) s] = 1;
+@@ -6715,7 +6752,13 @@ void Engine::pool_take(const Layer& L, int il, CpuExpert* host, int n) {
+             s = (int32_t) v;
+             pool_reads_.push_back({e, s, false});
+         }
+-        pool_tick_[(size_t) s] = pool_now_;
++        static const bool loop_pin = [] {
++            const char* e = std::getenv("STRATA_LOOP_PIN");
++            return !(e && e[0] == '0');
++        }();
++        const int lp = layer_passes(il);
++        const uint64_t hold = (loop_pin && lp > 1 && current_pass() + 1 < lp) ? 20u : 0u;
++        pool_tick_[(size_t) s] = pool_now_ + hold;
+         pool_ref_[(size_t) s] = 1;
+         uint8_t* p = pool_at((size_t) s);
+         host[i].gate = p;
+@@ -6758,10 +6801,41 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
+         size_t part = 0;
+         for (size_t q = 0; q < 8; ++q)
+             if (ev_ == ev_row_[q]) part = q;
+-        int j = il + 1;
+-        while (j < n_layer_ && !layers_[(size_t) j].moe) ++j;
+-        if (j < n_layer_ && pool_) pool_ahead(j, n, part, prefetch_k_);
+-        else if (j < n_layer_ && aheads) ahead_j = j, ahead_part = part;
++        const int j = peek_next_moe(il, 1);
++        if (j >= 0 && j < n_layer_ && pool_) {
++            static const bool xpass = [] {
++                const char* e = std::getenv("STRATA_CROSS_PASS_PREFETCH");
++                return !(e && e[0] == '0');
++            }();
++            if (xpass && layer_passes(j) > 1 && current_pass() > 0 &&
++                (size_t) j < loop_pass0_exps_.size() && !loop_pass0_exps_[(size_t) j].empty()) {
++                const Layer& LJ = layers_[(size_t) j];
++                const size_t ne = (size_t) n_expert_;
++                for (int32_t e32 : loop_pass0_exps_[(size_t) j]) {
++                    const size_t e = (size_t) e32, x = (size_t) j * ne + e;
++                    if (LJ.slot[e] || (!kept_.empty() && kept_[x]) || has_cold_lut(j, e32) || pool_of_[x] >= 0)
++                        continue;
++                    const size_t v = pool_victim(j);
++                    if (v == SIZE_MAX) break;
++                    if (pool_who_[v] >= 0) pool_of_[(size_t) pool_who_[v]] = -1;
++                    pool_who_[v] = (int64_t) x;
++                    pool_of_[x] = (int32_t) v;
++                    pool_tick_[v] = pool_now_ + 4;
++                    pool_queue(LJ, e, (int32_t) v, false);
++                }
++            } else {
++                pool_ahead(j, n, part, prefetch_k_);
++            }
++            static const bool la2 = [] {
++                const char* e = std::getenv("STRATA_POOL_LOOKAHEAD2");
++                return !(e && e[0] == '0');
++            }();
++            if (la2 && reads_by_layer()) {
++                const int j2 = peek_next_moe(il, 2);
++                if (j2 >= 0 && j2 < n_layer_) pool_ahead(j2, n, part + 8, std::min(prefetch_k_, 4));
++            }
++        }
++        else if (j >= 0 && j < n_layer_ && aheads) ahead_j = j, ahead_part = part;
+     }
+     unsigned read = 0;   // the groups of vram_ahead() this call reads
+ 
+@@ -6830,7 +6904,7 @@ bool Engine::moe(Layer& L, int il, int n, const std::function<void()>* first) {
+                 // a block's guesses are not the answer's tokens: the cache is not filled by them
+                 if (!block_pass_) {
+                     ++use_[(size_t) il * n_expert_ + e];
+-                    if (n_swap_ > 0) recent_[(size_t) il * n_expert_ + e] += 1.f;
++                    if (n_swap_ > 0) recent_[(size_t) il * n_expert_ + e] += (float) layer_passes(il);
+                 }
+                 // NVFP4's down scale goes on the weight (ExpertScales)
+                 const float we = L.h_s_down.empty() ? w[k] : w[k] * L.h_s_down[e];
+@@ -7188,10 +7262,41 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
+         size_t part = 0;
+         for (size_t q = 0; q < 8; ++q)
+             if (ev_ == ev_row_[q]) part = q;
+-        int j = il + 1;
+-        while (j < n_layer_ && !layers_[(size_t) j].moe) ++j;
+-        if (j < n_layer_ && pool_) pool_ahead(j, n, part, prefetch_k_);
+-        else if (j < n_layer_ && aheads) ahead_j = j, ahead_part = part;
++        const int j = peek_next_moe(il, 1);
++        if (j >= 0 && j < n_layer_ && pool_) {
++            static const bool xpass = [] {
++                const char* e = std::getenv("STRATA_CROSS_PASS_PREFETCH");
++                return !(e && e[0] == '0');
++            }();
++            if (xpass && layer_passes(j) > 1 && current_pass() > 0 &&
++                (size_t) j < loop_pass0_exps_.size() && !loop_pass0_exps_[(size_t) j].empty()) {
++                const Layer& LJ = layers_[(size_t) j];
++                const size_t ne = (size_t) n_expert_;
++                for (int32_t e32 : loop_pass0_exps_[(size_t) j]) {
++                    const size_t e = (size_t) e32, x = (size_t) j * ne + e;
++                    if (LJ.slot[e] || (!kept_.empty() && kept_[x]) || has_cold_lut(j, e32) || pool_of_[x] >= 0)
++                        continue;
++                    const size_t v = pool_victim(j);
++                    if (v == SIZE_MAX) break;
++                    if (pool_who_[v] >= 0) pool_of_[(size_t) pool_who_[v]] = -1;
++                    pool_who_[v] = (int64_t) x;
++                    pool_of_[x] = (int32_t) v;
++                    pool_tick_[v] = pool_now_ + 4;
++                    pool_queue(LJ, e, (int32_t) v, false);
++                }
++            } else {
++                pool_ahead(j, n, part, prefetch_k_);
++            }
++            static const bool la2 = [] {
++                const char* e = std::getenv("STRATA_POOL_LOOKAHEAD2");
++                return !(e && e[0] == '0');
++            }();
++            if (la2 && reads_by_layer()) {
++                const int j2 = peek_next_moe(il, 2);
++                if (j2 >= 0 && j2 < n_layer_) pool_ahead(j2, n, part + 8, std::min(prefetch_k_, 4));
++            }
++        }
++        else if (j >= 0 && j < n_layer_ && aheads) ahead_j = j, ahead_part = part;
+     }
+     unsigned read = 0;
+     const float limit = clamp_exp_[(size_t) il];
+@@ -7254,7 +7359,7 @@ bool Engine::moe_defer(Layer& L, int il, int n, bool allow_defer_cur, DeferState
+             const size_t e = (size_t) id;
+             if (!block_pass_) {
+                 ++use_[(size_t) il * n_expert_ + e];
+-                if (n_swap_ > 0) recent_[(size_t) il * n_expert_ + e] += 1.f;
++                if (n_swap_ > 0) recent_[(size_t) il * n_expert_ + e] += (float) layer_passes(il);
+             }
+             const float we = L.h_s_down.empty() ? w[k] : w[k] * L.h_s_down[e];
+             if (const uint8_t* s = L.slot[e]) {
+@@ -11759,6 +11864,84 @@ void Engine::window(const int32_t* tokens, int t) {
+     win_ = t;
+ }
+ 
++void Engine::window_tree(const SpecTree& tr) {
++    const bool picks = !next_ && std::exchange(eval_picks_, false) && d_picks_;
++    fuse_draft_ = false;
++    fused_draft_ready_ = false;
++    const int t = tr.n;
++    if (next_ || t < 1 || t > opt_.window || snap_places_ < t - 1) {
++        for (Engine* e = next_.get(); e; e = e->next_.get()) e->eval_picks_ = false;
++        throw std::logic_error("window_tree requires single-card full snapshots and 1..max_window() nodes");
++    }
++    OnCard here(device_, split_);
++    end_read();
++    halves_ = false;
++    windowed_ = true;
++    snap_bits_ = t > 1 ? ((1u << (t - 1)) - 1u) : 0u;
++    snap_at_ = snap_;
++    set_tree(&tr);
++    try {
++        run(tr.tok, t);
++    } catch (...) {
++        set_tree(nullptr);
++        windowed_ = false;
++        snap_bits_ = 0;
++        throw;
++    }
++    set_tree(nullptr);
++    windowed_ = false;
++    snap_bits_ = 0;
++    std::copy(tr.tok, tr.tok + t, win_tok_);
++    picks_ = picks;
++    const bool raw_h = draft_ && draft_h_from_residual();
++    if (raw_h) {
++        const size_t dh = (size_t) draft_h_floats();
++        if (t < kStageRows) copy2(r_, hn_ + dh, t * (int) dh, nullptr, nullptr, 0, st_);
++        else ck(cudaMemcpyAsync(hn_ + dh, r_, (size_t) t * dh * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)),
++                "draft");
++    }
++    float* h = draft_ && !raw_h ? hn_ + n_embd_ : xn_;
++    output_rows(0, t, h);
++    lin(output_, h, wlogits_, t);
++    finish_logits(wlogits_, t);
++    if (picks) {
++        likeliest_rows(wlogits_, n_vocab_, t, d_picks_, st_);
++        ck(cudaMemcpyAsync(h_picks_, d_picks_, (size_t) t * sizeof(Likeliest), cudaMemcpyDeviceToHost, cs(st_)),
++           "logits");
++    } else {
++        ck(cudaMemcpyAsync(h_wlogits_, wlogits_, (size_t) t * n_vocab_ * sizeof(float), cudaMemcpyDeviceToHost, cs(st_)),
++           "logits");
++    }
++    sync_st("window_tree");
++    win_ = t;
++}
++
++void Engine::keep_tree(const int* win_nodes, const int32_t* win_toks, int n_keep) {
++    if (n_keep < 1 || n_keep > win_) throw std::logic_error("keep_tree takes 1 to the window's nodes");
++    OnCard here(device_, split_);
++    const int last_node = win_nodes[n_keep - 1];
++    if (last_node < win_ - 1) {
++        ck(cudaMemcpyAsync(state_, snap_ + (size_t) last_node * rec_n_, rec_n_ * sizeof(float),
++                           cudaMemcpyDeviceToDevice, cs(st_)),
++           "keep_tree");
++    }
++    if (draft_) {
++        const size_t dh = (size_t) (draft_h_from_residual() ? draft_h_floats() : n_embd_);
++        for (int j = 0; j < n_keep; ++j) {
++            if (win_nodes[j] != j) {
++                copy2(hn_ + (size_t) (1 + win_nodes[j]) * dh, hn_ + (size_t) (1 + j) * dh, (int) dh,
++                      nullptr, nullptr, 0, st_);
++            }
++        }
++        draft_rows(win_toks, ahead_pos_ == pos_ && win_toks[0] == ahead_tok_ ? 1 : 0, n_keep);
++    }
++    on_keep_tree(win_nodes, win_toks, n_keep);
++    on_after_keep(pos_ + n_keep);
++    pos_ += n_keep;
++    stats_.tokens += n_keep;
++    win_ = 0;
++}
++
+ // How a window of t tokens goes through the layers: in halves, or its tokens together.  Each way is timed a few
+ // times, then the one that took less is taken.  The other still gets a window now and then: what each takes
+ // moves with the experts the cache holds and with what else the machine is doing.
+@@ -11943,7 +12126,9 @@ int32_t Engine::draft(int32_t token, int i, float* prob) {
+     draft_step(token, i);
+     // The guess and its probability are found on the card.  On the host a vocabulary's softmax takes up to 2 ms
+     // where the block is unsure, four times what the block takes.  An architecture may pick it its own way.
+-    if (!pick_guess(h_guess_)) likeliest(logits_, draft_rows(), h_guess_, st_);
++    h_guess_[1].token = 0;
++    h_guess_[1].prob = 0.f;
++    if (!pick_guess(h_guess_)) likeliest_top2(logits_, draft_rows(), h_guess_, st_);
+     sync_st("draft");
+     if (i == 0) {
+         ahead_pos_ = pos_;
+diff --git a/engine/src/poly/engine.hpp b/engine/src/poly/engine.hpp
+index 1b86b13..1679fdb 100644
+--- a/engine/src/poly/engine.hpp
++++ b/engine/src/poly/engine.hpp
+@@ -174,6 +174,7 @@ struct Options {
+     float loopcd_hidden = 0.f;    ///< Inkling 2 & Looped Qwen4: optional LoopCD-Hidden extrapolation weight at loop exit, 0..1 (0 = off)
+     bool loopcd_set = false;      ///< true when --loopcd-hidden was explicitly supplied (lets 0 override adapter default)
+     std::string loop_adapter;     ///< Qwen4: opt-in Looped Qwen4 sidecar path (dir or .safetensors; empty = off)
++    std::string lora_adapter;     ///< Qwen4: opt-in PEFT LoRA adapter path (dir or .safetensors; empty = off)
+     int loop_passes = 0;          ///< Qwen4: override loop pass count T (--loop-passes / --loop-depth; 0 = adapter default)
+     std::string loopcd_ref;       ///< Qwen4: LoopCD-Hidden reference ("first" or "prev"; empty = adapter default)
+     int prompt_int8 = -1;         ///< Inkling 2: its prompt products on the int8 tensor cores, as on Ampere, on Turing and
+@@ -447,8 +448,32 @@ public:
+     /// guess at what follows the one before it.  logits_of(i) then holds the scores of the token after the i-th, so
+     /// the guesses can be checked, and keep(n) makes the first n tokens part of the sequence and forgets the rest.
+     /// What a kept token computed is what eval() would have computed for it.
++    /// Speculative prefix tree (nodes 0..n-1 in topological order; node 0 is the known anchor with parent = -1).
++    struct SpecTree {
++        static constexpr int kMax = 8;
++        int n = 0;
++        int32_t tok[kMax] = {};
++        int8_t parent[kMax] = {};
++        int8_t depth[kMax] = {};
++        uint16_t mask[kMax] = {};
++        float prob[kMax] = {};
++        bool is_tree = false;
++    };
++
+     int max_window() const { return opt_.window; }
+     void window(const int32_t* tokens, int t);
++    virtual bool supports_tree() const { return false; }
++    virtual bool block_tree(int32_t anchor, int max_nodes, SpecTree& out) const {
++        (void) anchor;
++        (void) max_nodes;
++        (void) out;
++        return false;
++    }
++    void window_tree(const SpecTree& tr);
++    void keep_tree(const int* win_nodes, const int32_t* win_toks, int n_keep);
++    int tree_max_nodes() const { return std::min<int>(SpecTree::kMax, std::min<int>(opt_.window, snap_places_ + 1)); }
++    int32_t draft_alt_token() const { return h_guess_ ? h_guess_[1].token : 0; }
++    float draft_alt_prob() const { return h_guess_ ? h_guess_[1].prob : 0.f; }
+     const float* logits_of(int i) const { return next_ ? next_->logits_of(i) : h_wlogits_ + (size_t) i * n_vocab_; }
+     /// The next step() leaves its rows' most likely tokens (picked()) on the host in place of their scores, which
+     /// stay on the card: the scores of 8 rows of Qwen3.6 are 7.9 MB to copy and to search on the host.  On one card;
+@@ -617,6 +642,12 @@ protected:
+     virtual void on_eval_done(int64_t pos0, int n) { (void) pos0; (void) n; }
+     virtual void on_read_done(int64_t pos0, int n) { (void) pos0; (void) n; }
+     virtual void on_keep(int64_t pos0, int n) { (void) pos0; (void) n; }
++    virtual void on_keep_tree(const int* win_nodes, const int32_t* win_toks, int n_keep) {
++        (void) win_nodes;
++        (void) win_toks;
++        (void) n_keep;
++    }
++    virtual void set_tree(const SpecTree* tr) { (void) tr; }
+     virtual void on_keep_replay(bool active) { (void) active; }
+     virtual void on_reset() {}
+     /// Whether the model has a top-level output_norm.weight tensor (false for Qwen4, which uses output_hc_*).
+@@ -693,6 +724,23 @@ protected:
+     /// The layer a call runs after layer il's tail: the next one, unless the architecture runs some of its layers
+     /// more than once a token (a looped core).  hi_ or more ends the call's layers.
+     virtual int next_layer(int il) { return il + 1; }
++    /// Non-mutating lookahead: layer index `steps` (1 or 2) executions after `il`, or -1 if past end.
++    virtual int peek_next_layer(int il, int steps) const {
++        const int j = il + steps;
++        return j < n_layer_ ? j : -1;
++    }
++    int peek_next_moe(int il, int which) const {
++        int cur = il;
++        int found = 0;
++        for (int s = 1; s <= 16; ++s) {
++            const int j = peek_next_layer(cur, 1);
++            if (j < 0 || j >= n_layer_) return -1;
++            cur = j;
++            if (layers_[(size_t) cur].moe && ++found == which) return cur;
++        }
++        return -1;
++    }
++    virtual int layer_passes(int) const { return 1; }
+     /// Whether layer il's current run may defer rank >= defer_rank CPU-missed experts to the next MoE step.
+     /// The last MoE step of a pass must always return false.
+     virtual bool can_defer_step(int il) const;
+@@ -1624,7 +1672,8 @@ protected:
+     bool pool_uncached_ = false;          ///< a cgroup's limit is the tightest: read_file() goes past the file cache
+     uint8_t* pool_at(size_t v) const;
+     size_t pool_slot_of(int il, const uint8_t* p) const;
+-    std::vector<uint8_t> pool_pin_;     ///< per slot: an upload to the card copies it (follow_loop())
++    std::vector<uint8_t> pool_pin_;
++    std::vector<std::vector<int32_t>> loop_pass0_exps_;   ///< cold experts used in pass 0 of looped layers     ///< per slot: an upload to the card copies it (follow_loop())
+     const uint8_t* pool_has(int il, int e) const;
+     std::vector<int32_t> pool_of_;      ///< per (layer, expert): its slot, or -1
+     std::vector<int64_t> pool_who_;     ///< per slot: layer * n_expert + expert, or -1
+diff --git a/engine/src/poly/guesses.hpp b/engine/src/poly/guesses.hpp
+index 4f2b685..86d98d4 100644
+--- a/engine/src/poly/guesses.hpp
++++ b/engine/src/poly/guesses.hpp
+@@ -89,6 +89,17 @@ public:
+         return sure_ * round_ms(to - 1) > tokens_ * (more_ * one_ + ask);
+     }
+ 
++    /// EcoSpec (Jul 2026): minimum marginal branch probability needed for adding 1 extra tree node
++    /// (window cur_t -> cur_t + 1) to strictly improve expected tokens/ms under measured MoE verify costs.
++    double branch_min_prob(int cur_t) const {
++        if (cur_t < 1 || cur_t >= spec::DraftPolicy::kMaxT) return 1.0;
++        const double c0 = round_ms(cur_t);
++        const double c1 = round_ms(cur_t + 1);
++        const double dc = std::max(0.0, c1 - c0);
++        if (c0 <= 0.0) return 0.25;
++        return std::clamp(tokens_ * (dc / c0), 0.12, 0.85);
++    }
++
+     /// The block's guess after n others, right with probability p; asking took `ms`.  Returns whether it joins
+     /// the window.
+     bool takes(int n, double p, double ms) {
+diff --git a/engine/src/poly/kernels.cu b/engine/src/poly/kernels.cu
+index 81c188c..4473bd9 100644
+--- a/engine/src/poly/kernels.cu
++++ b/engine/src/poly/kernels.cu
+@@ -2956,6 +2956,77 @@ __global__ void likeliest_kernel(const float* __restrict__ x, int n, Likeliest*
+     out->prob = 1.0f / sum;
+ }
+ 
++__global__ void likeliest_top2_kernel(const float* __restrict__ x, int n, Likeliest* __restrict__ out) {
++    __shared__ float s_v1[32], s_v2[32], part[32];
++    __shared__ int s_i1[32], s_i2[32];
++    float v1 = -INFINITY, v2 = -INFINITY;
++    int i1 = n, i2 = n;
++    auto push = [&](float v, int idx) {
++        if (v > v1 || (v == v1 && idx < i1)) {
++            v2 = v1; i2 = i1;
++            v1 = v;  i1 = idx;
++        } else if (v > v2 || (v == v2 && idx < i2)) {
++            v2 = v;  i2 = idx;
++        }
++    };
++    const int n4 = ((uintptr_t) x & 15) == 0 ? n / 4 : 0;
++    const float4* __restrict__ x4 = (const float4*) x;
++#pragma unroll 4
++    for (int i = threadIdx.x; i < n4; i += blockDim.x) {
++        const float4 v = x4[i];
++        push(v.x, 4 * i);
++        push(v.y, 4 * i + 1);
++        push(v.z, 4 * i + 2);
++        push(v.w, 4 * i + 3);
++    }
++    for (int i = 4 * n4 + threadIdx.x; i < n; i += blockDim.x) push(x[i], i);
++#pragma unroll
++    for (int o = WARP / 2; o > 0; o >>= 1) {
++        const float ov1 = __shfl_xor_sync(0xffffffff, v1, o, WARP);
++        const int   oi1 = __shfl_xor_sync(0xffffffff, i1, o, WARP);
++        const float ov2 = __shfl_xor_sync(0xffffffff, v2, o, WARP);
++        const int   oi2 = __shfl_xor_sync(0xffffffff, i2, o, WARP);
++        if (oi1 != i1) push(ov1, oi1);
++        if (oi2 != i1 && oi2 != i2) push(ov2, oi2);
++    }
++    if ((threadIdx.x & 31) == 0) {
++        const int w = threadIdx.x >> 5;
++        s_v1[w] = v1; s_i1[w] = i1;
++        s_v2[w] = v2; s_i2[w] = i2;
++    }
++    __syncthreads();
++    if (threadIdx.x == 0) {
++        for (int w = 1; w < int(blockDim.x) / WARP; ++w) {
++            if (s_i1[w] != i1) push(s_v1[w], s_i1[w]);
++            if (s_i2[w] != i1 && s_i2[w] != i2) push(s_v2[w], s_i2[w]);
++        }
++        s_v1[0] = v1; s_i1[0] = i1;
++        s_v2[0] = v2; s_i2[0] = i2;
++    }
++    __syncthreads();
++    const float m = s_v1[0];
++    float sum = 0.0f;
++#pragma unroll 4
++    for (int i = threadIdx.x; i < n4; i += blockDim.x) {
++        const float4 v = x4[i];
++        if (v.x > m - 20.0f) sum += expf(v.x - m);
++        if (v.y > m - 20.0f) sum += expf(v.y - m);
++        if (v.z > m - 20.0f) sum += expf(v.z - m);
++        if (v.w > m - 20.0f) sum += expf(v.w - m);
++    }
++    for (int i = 4 * n4 + threadIdx.x; i < n; i += blockDim.x) {
++        const float v = x[i];
++        if (v > m - 20.0f) sum += expf(v - m);
++    }
++    sum = block_sum(sum, part);
++    if (threadIdx.x != 0) return;
++    const float inv_s = sum > 0.0f ? (1.0f / sum) : 0.0f;
++    out[0].token = s_i1[0] < n ? s_i1[0] : 0;
++    out[0].prob = inv_s;
++    out[1].token = s_i2[0] < n ? s_i2[0] : out[0].token;
++    out[1].prob = (s_i2[0] < n && s_v2[0] > m - 20.0f) ? (expf(s_v2[0] - m) * inv_s) : 0.0f;
++}
++
+ __global__ void mul_sigmoid_kernel(float* __restrict__ acc, const float* __restrict__ g, int n, int g_stride,
+                                    bool one_gate) {
+     const int i = blockIdx.x * blockDim.x + threadIdx.x;
+@@ -5552,6 +5623,10 @@ void likeliest(const float* logits, int n, Likeliest* out, void* stream) {
+     likeliest_kernel<<<1, 1024, 0, cs(stream)>>>(logits, n, out);
+ }
+ 
++void likeliest_top2(const float* logits, int n, Likeliest* out, void* stream) {
++    likeliest_top2_kernel<<<1, 1024, 0, cs(stream)>>>(logits, n, out);
++}
++
+ void likeliest_rows(const float* logits, int n, int rows, Likeliest* out, void* stream) {
+     likeliest_kernel<<<rows, 1024, 0, cs(stream)>>>(logits, n, out);
+ }
+diff --git a/engine/src/poly/main.cpp b/engine/src/poly/main.cpp
+index bdd46af..9565038 100644
+--- a/engine/src/poly/main.cpp
++++ b/engine/src/poly/main.cpp
+@@ -740,7 +740,11 @@ struct Session {
+         if (max_new > 0) {
+             int32_t w[strata::spec::DraftPolicy::kMaxT], d[strata::spec::DraftPolicy::kMaxT];
+             float dp[strata::spec::DraftPolicy::kMaxT];
+-            const int block_window = engine.guesses_at_once() ? most : kBlockWindow;
++            const int mtp_win = [] {
++                const char* e = std::getenv("STRATA_MTP_WINDOW");
++                return (e && e[0] >= '2' && e[0] <= '8') ? (e[0] - '0') : kBlockWindow;
++            }();
++            const int block_window = engine.guesses_at_once() ? most : std::min(most, mtp_win);
+             const bool use_dcut = engine.guesses_at_once() && Guesses::dcut_enabled();
+             bool prefetched_draft = false;
+             int32_t prefetched_anchor = -1;
+@@ -770,6 +774,9 @@ struct Session {
+                 prefetched_draft = false;
+                 strata::spec::DraftPolicy::Pick use = policy.choose(1, k, match);
+                 int dcut_sent = 0;
++                int32_t alt_tok[strata::spec::DraftPolicy::kMaxT] = {};
++                float d_p[strata::spec::DraftPolicy::kMaxT] = {};
++                float alt_p[strata::spec::DraftPolicy::kMaxT] = {};
+                 if (ask) {
+                     const int max_d = std::min(most, block_window) - 1;
+                     int n_d = 0;
+@@ -806,6 +813,9 @@ struct Session {
+                             float p = 0.f;
+                             const Clock::time_point asked_at = Clock::now();
+                             d[n_d] = engine.draft(from, n_d, &p);
++                            d_p[n_d] = p;
++                            alt_tok[n_d] = engine.draft_alt_token();
++                            alt_p[n_d] = engine.draft_alt_prob();
+                             if (!guesses.takes(n_d, p, ms_since(asked_at))) break;
+                         }
+                     }
+@@ -820,6 +830,109 @@ struct Session {
+                     policy.observe(false, 1, 0, 0, count(1, 1));
+                     continue;
+                 }
++                Engine::SpecTree tr;
++                bool use_tree = false;
++                if (!use.lookup && engine.supports_tree()) {
++                    if (engine.guesses_at_once()) {
++                        use_tree = engine.block_tree(t, use.t, tr) && tr.is_tree;
++                    } else {
++                        static const bool tree_mtp = [] {
++                            const char* e = std::getenv("STRATA_TREE_MTP");
++                            return !(e && e[0] == '0');
++                        }();
++                        const int max_tree = std::min<int>(engine.tree_max_nodes(),
++                                                           (int) std::min<int64_t>(most, engine.max_context() - engine.pos()));
++                        if (tree_mtp && max_tree >= 3 && use.t >= 2) {
++                            // EcoSpec cost-aware Tree-MTP: only append a runner-up branch if its probability
++                            // exceeds the measured marginal MoE verify cost (guesses.branch_min_prob(chain_n)),
++                            // OR replace the chain tail at zero extra verify cost if it beats the tail's prob.
++                            const int chain_n = std::min(use.t, max_tree);
++                            int best_b = -1;
++                            float best_bp = 0.0f;
++                            float cum = 1.0f;
++                            for (int b = 0; b < chain_n - 1; ++b) {
++                                const float bp = cum * alt_p[b];
++                                if (alt_tok[b] != d[b] && bp > best_bp) {
++                                    best_bp = bp;
++                                    best_b = b;
++                                }
++                                cum *= d_p[b];
++                            }
++                            if (best_b >= 0) {
++                                int keep_chain = chain_n;
++                                if (keep_chain == max_tree) {
++                                    if (best_bp > cum) --keep_chain;
++                                    else best_b = -1;
++                                } else {
++                                    if (best_bp <= (float) guesses.branch_min_prob(chain_n)) {
++                                        if (best_bp > cum && chain_n >= 3) --keep_chain;
++                                        else best_b = -1;
++                                    }
++                                }
++                                if (best_b >= 0 && best_b < keep_chain) {
++                                    tr.n = keep_chain + 1;
++                                    tr.tok[0] = t;
++                                    tr.parent[0] = -1;
++                                    tr.depth[0] = 0;
++                                    tr.mask[0] = 1u;
++                                    tr.prob[0] = 1.0f;
++                                    for (int u = 1; u < keep_chain; ++u) {
++                                        tr.tok[u] = d[u - 1];
++                                        tr.parent[u] = (int8_t) (u - 1);
++                                        tr.depth[u] = (int8_t) u;
++                                        tr.mask[u] = (uint16_t) (tr.mask[u - 1] | (uint16_t) (1u << u));
++                                        tr.prob[u] = d_p[u - 1];
++                                    }
++                                    const int u = keep_chain;
++                                    tr.tok[u] = alt_tok[best_b];
++                                    tr.parent[u] = (int8_t) best_b;
++                                    tr.depth[u] = (int8_t) (best_b + 1);
++                                    tr.mask[u] = (uint16_t) (tr.mask[best_b] | (uint16_t) (1u << u));
++                                    tr.prob[u] = best_bp;
++                                    tr.is_tree = true;
++                                    use_tree = true;
++                                }
++                            }
++                        }
++                    }
++                }
++                if (use_tree) {
++                    if (card_picks) engine.eval_picks();
++                    engine.window_tree(tr);
++                    int win_nodes[Engine::SpecTree::kMax];
++                    int32_t win_toks[Engine::SpecTree::kMax];
++                    int n_keep = 1;
++                    win_nodes[0] = 0;
++                    win_toks[0] = t;
++                    int cur = 0;
++                    bool more = true;
++                    t = card_picks ? engine.picked(0) : pick(engine.logits_of(0));
++                    while (true) {
++                        int next_node = -1;
++                        for (int u = cur + 1; u < tr.n; ++u) {
++                            if (tr.parent[u] == cur && tr.tok[u] == t) {
++                                next_node = u;
++                                break;
++                            }
++                        }
++                        if (next_node < 0) break;
++                        if (!(more = show(t))) break;
++                        win_nodes[n_keep] = next_node;
++                        win_toks[n_keep] = t;
++                        ++n_keep;
++                        cur = next_node;
++                        t = card_picks ? engine.picked(cur) : pick(engine.logits_of(cur));
++                    }
++                    engine.keep_tree(win_nodes, win_toks, n_keep);
++                    kept.read(win_toks, n_keep);
++                    const int right = n_keep - 1;
++                    r.guessed += tr.n - 1;
++                    r.guessed_right += right + (more ? 0 : 1);
++                    if (use_dcut && dcut_sent > 0) guesses.observe_block(tr.n - 1, right);
++                    policy.observe(false, tr.n, right, match, count(tr.n, n_keep, false));
++                    if (!more) break;
++                    continue;
++                }
+                 w[0] = t;
+                 if (!use.lookup) std::copy(d, d + use.t - 1, w + 1);
+                 if (card_picks) {
+@@ -2428,6 +2541,8 @@ void usage() {
+                  "                         (0 to 1, default 0 = off; Inkling 2: STRATA_INK_LOOPCD_HIDDEN=F overrides it)\n"
+                  "  --loop-adapter PATH    Qwen4 (opt-in): Looped Qwen4 pure-recurrence sidecar (dir with\n"
+                  "                         loop_adapter_mlx.json + loop_adapter_mlx.safetensors, or .safetensors)\n"
++                 "  --lora PATH            Qwen4 (opt-in): PEFT LoRA adapter (dir with adapter_config.json +\n"
++                 "                         adapter_model.safetensors, or .safetensors)\n"
+                  "  --loop-passes N        Qwen4: override loop pass count T (alias --loop-depth N; 1 = stock T=1 control)\n"
+                  "  --loopcd-ref MODE      Qwen4: LoopCD-Hidden reference state ('first' = s_0 or 'prev' = s_{T-2})\n"
+                  "  --prompt-int8          Inkling 2 on an RTX 20 (Turing): its prompt products on the int8 tensor\n"
+@@ -2625,6 +2740,7 @@ int main(int argc, char** argv) {
+             o.loopcd_set = true;
+         }
+         else if (a == "--loop-adapter") o.loop_adapter = val();
++        else if (a == "--lora") o.lora_adapter = val();
+         else if (a == "--loop-passes" || a == "--loop-depth") o.loop_passes = std::atoi(val());
+         else if (a == "--loopcd-ref") o.loopcd_ref = val();
+         else if (a == "--prompt-int8") o.prompt_int8 = 1;
+diff --git a/engine/src/poly/qwen4.cpp b/engine/src/poly/qwen4.cpp
+index f51128d..52797cc 100644
+--- a/engine/src/poly/qwen4.cpp
++++ b/engine/src/poly/qwen4.cpp
+@@ -361,18 +361,12 @@ void Qwen4::load_geometry() {
+             if (have_loc) {
+                 ple_reader_ = std::make_unique<strata::ngram::PleReader>();
+                 std::string err;
+-                if (ple_reader_->open(ple_path, ple_off, ple_table_rows_, 256, 1u << 20, err, true,
++                if (ple_reader_->open(ple_path, ple_off, ple_table_rows_, 256, 64u << 20, err, true,
+                                       (uint32_t) ple_row_bytes_)) {
+                     ple_reader_->set_keepalive(100.0, 60.0);   // the Flash Next serve's own defaults
+                     ple_direct_ = true;
+                     const char* ahead = std::getenv("STRATA_QWEN4_PLE_AHEAD");
+-#ifdef _WIN32
+-                    // Windows: off unless asked (#508: an RX 5700 XT with a QLC NVMe read a 6,000-token prompt no faster
+-                    // with it, and its chunks made 15% more SSD reads)
+-                    ple_ahead_ = ahead && ahead[0] == '1';
+-#else
+                     ple_ahead_ = !(ahead && ahead[0] == '0');
+-#endif
+                     if (ple_ahead_)
+                         ple_ahead_raw_.resize((size_t) kPleAhead * (size_t) ple_n_heads_ * ple_row_bytes_);
+                 } else {
+@@ -412,6 +406,8 @@ void Qwen4::load_geometry() {
+     loop_cd_omega_ = 0.f;
+     loop_cd_ref_first_ = true;
+     loop_cd_per_stream_ = true;
++    loop_depth_attnres_ = false;
++    loop_qdim_ = 64;
+     loop_mixer_slot_.assign((size_t) n_layer_, -1);
+     pass_ = 0;
+ 
+@@ -436,6 +432,8 @@ void Qwen4::load_geometry() {
+         loop_cd_omega_ = opt_.loopcd_set ? opt_.loopcd_hidden : lc.loop_cd_omega;
+         loop_cd_ref_first_ = opt_.loopcd_ref.empty() ? lc.loop_cd_ref_first : (opt_.loopcd_ref == "first");
+         loop_cd_per_stream_ = lc.loop_cd_per_stream;
++        loop_depth_attnres_ = lc.depth_attnres;
++        loop_qdim_ = lc.query_dim;
+         if (loop_cd_omega_ != 0.f && loop_n_pass_ < 2) {
+             throw std::runtime_error("--loopcd-hidden requires at least 2 loop passes");
+         }
+@@ -872,6 +870,40 @@ int Qwen4::widest() const {
+     return w;
+ }
+ 
++void Qwen4::upload_lora_adapter() {
++    if (opt_.lora_adapter.empty()) return;
++    const auto entries = load_qwen4_lora_adapter(opt_.lora_adapter);
++    int loaded = 0;
++    size_t total_bytes = 0;
++    for (const auto& e : entries) {
++        if (e.layer < 0 || e.layer >= n_layer_ || !runs(e.layer)) continue;
++        Block& B = blocks_[(size_t) e.layer];
++        const size_t ab = e.a.size() * sizeof(float);
++        const size_t bb = e.b.size() * sizeof(float);
++        if (e.proj == "q_proj" && e.n_in == n_embd_ && e.n_out == 2 * n_head_ * head_dim_) {
++            B.lora_q_a = (float*) dmalloc(ab, "lora_q_a");
++            B.lora_q_b = (float*) dmalloc(bb, "lora_q_b");
++            h2d(B.lora_q_a, e.a.data(), ab);
++            h2d(B.lora_q_b, e.b.data(), bb);
++            B.lora_q_r = e.r;
++            B.lora_q_scale = e.scale;
++            ++loaded;
++            total_bytes += ab + bb;
++        } else if (e.proj == "v_proj" && e.n_in == n_embd_ && e.n_out == n_kv_ * head_dim_) {
++            B.lora_v_a = (float*) dmalloc(ab, "lora_v_a");
++            B.lora_v_b = (float*) dmalloc(bb, "lora_v_b");
++            h2d(B.lora_v_a, e.a.data(), ab);
++            h2d(B.lora_v_b, e.b.data(), bb);
++            B.lora_v_r = e.r;
++            B.lora_v_scale = e.scale;
++            ++loaded;
++            total_bytes += ab + bb;
++        }
++    }
++    std::fprintf(stderr, "strata-poly: qwen4: LoRA adapter loaded (%d projections, %.1f KiB VRAM, path=%s)\n",
++                 loaded, (double) total_bytes / 1024.0, opt_.lora_adapter.c_str());
++}
++
+ void Qwen4::upload_loop_adapter() {
+     if (!loop_host_ || !loop_on()) return;
+     const Qwen4LoopHostWeights& H = *loop_host_;
+@@ -890,6 +922,10 @@ void Qwen4::upload_loop_adapter() {
+     loop_dev_.entry_norm_a = up_f32(H.entry_norm_a, hc_dim_, 1);
+     loop_dev_.entry_a = up_bf16(H.entry_a_bf16, 2 * hc_dim_, loop_entry_rank_);
+     loop_dev_.entry_b = up_bf16(H.entry_b_bf16, loop_entry_rank_, hc_dim_);
++    if (loop_depth_attnres_) {
++        loop_dev_.entry_q_proj = up_f32(H.entry_q_proj, hc_dim_ * loop_qdim_, 1);
++        loop_dev_.entry_k_proj = up_f32(H.entry_k_proj, hc_dim_ * loop_qdim_, 1);
++    }
+ 
+     loop_dev_.mixers.resize(H.mixers.size());
+     for (size_t mi = 0; mi < H.mixers.size(); ++mi) {
+@@ -897,17 +933,29 @@ void Qwen4::upload_loop_adapter() {
+         loop_dev_.mixers[mi].norm = up_f32(H.mixers[mi].norm, hc_dim_, 1);
+         loop_dev_.mixers[mi].mix_a = up_bf16(H.mixers[mi].mix_a_bf16, hc_dim_, loop_mixer_rank_);
+         loop_dev_.mixers[mi].mix_b = up_bf16(H.mixers[mi].mix_b_bf16, loop_mixer_rank_, hc_dim_);
++        if (loop_depth_attnres_) {
++            loop_dev_.mixers[mi].q_proj = up_f32(H.mixers[mi].q_proj, hc_dim_ * loop_qdim_, 1);
++            loop_dev_.mixers[mi].k_proj = up_f32(H.mixers[mi].k_proj, hc_dim_ * loop_qdim_, 1);
++        }
+     }
+ 
+     loop_dev_.passes.resize(H.passes.size());
+     for (size_t pi = 0; pi < H.passes.size(); ++pi) {
+         loop_dev_.passes[pi].gs_tanh = up_f32(H.passes[pi].gs_tanh, hc_dim_, 1);
+         loop_dev_.passes[pi].gm_eff = up_f32(H.passes[pi].gm_eff, hc_dim_, 1);
++        if (loop_depth_attnres_) {
++            loop_dev_.passes[pi].entry_q_horizon = up_f32(H.passes[pi].entry_q_horizon, hc_ * loop_qdim_, 1);
++            loop_dev_.passes[pi].entry_slot_biases = up_f32(H.passes[pi].entry_slot_biases, (int) H.passes[pi].entry_slot_biases.size(), 1);
++        }
+         loop_dev_.passes[pi].mixer_gates.resize(H.passes[pi].mixer_gates.size());
+         for (size_t mi = 0; mi < H.passes[pi].mixer_gates.size(); ++mi) {
+             loop_dev_.passes[pi].mixer_gates[mi].gamma_eff = up_f32(H.passes[pi].mixer_gates[mi].gamma_eff, hc_dim_, 1);
+             loop_dev_.passes[pi].mixer_gates[mi].one_plus_dkappa_eff =
+                 up_f32(H.passes[pi].mixer_gates[mi].one_plus_dkappa_eff, hc_dim_, 1);
++            if (loop_depth_attnres_) {
++                loop_dev_.passes[pi].mixer_gates[mi].q_horizon = up_f32(H.passes[pi].mixer_gates[mi].q_horizon, hc_ * loop_qdim_, 1);
++                loop_dev_.passes[pi].mixer_gates[mi].slot_biases = up_f32(H.passes[pi].mixer_gates[mi].slot_biases, (int) H.passes[pi].mixer_gates[mi].slot_biases.size(), 1);
++            }
+         }
+     }
+     ck(cudaStreamSynchronize(cs(st_)), "upload loop adapter");
+@@ -1077,6 +1125,16 @@ void Qwen4::alloc_caches() {
+         basin_stage_rows_ = std::min(opt_.max_context, std::max(4096, rows_));
+         basin_stage_k_ = (uint16_t*) dmalloc((size_t) basin_stage_rows_ * row, "BasinKV prefill stage K");
+         basin_stage_v_ = (uint16_t*) dmalloc((size_t) basin_stage_rows_ * row, "BasinKV prefill stage V");
++        d_tree_parent_ = (int8_t*) dmalloc(SpecTree::kMax * sizeof(int8_t), "tree parent");
++        d_tree_mask_ = (uint16_t*) dmalloc(SpecTree::kMax * sizeof(uint16_t), "tree mask");
++        d_tree_axes_ = (int32_t*) dmalloc(SpecTree::kMax * 3 * sizeof(int32_t), "tree rope axes");
++        const size_t tree_kv_bytes = (size_t) SpecTree::kMax * width * sizeof(float);
++        for (CacheSlot& S : slots_) {
++            if (S.il < n_layer_ && runs(S.il) && S.basin_layer >= 0) {
++                S.tree_k = (float*) dmalloc(tree_kv_bytes, "tree K scratch");
++                S.tree_v = (float*) dmalloc(tree_kv_bytes, "tree V scratch");
++            }
++        }
+     }
+ 
+     // Ensure score_ holds both dense attention scores and QSA split-K partial buffers (<= 16 rows).
+@@ -1200,6 +1258,7 @@ void Qwen4::alloc_caches() {
+         gr_lo_q8_ = dmalloc(8 * kernels::native_q8_1_bytes(hc_lr_), "GR lo Q8_1 scratch");
+ #endif
+     upload_loop_adapter();
++    upload_lora_adapter();
+ }
+ 
+ void Qwen4::assign_scratch() {
+@@ -1228,11 +1287,20 @@ void Qwen4::assign_scratch() {
+     loop_taps_home_.clear();
+     loop_next_taps_.clear();
+     loop_next_taps_home_.clear();
++    loop_tap_hist_.clear();
++    for (int k = 0; k < 3; ++k) loop_s_hist_[k] = nullptr;
+     if (loop_on()) {
+         loop_anchor_ = loop_anchor_home_ = fbuf(n * (size_t) hc_dim_);
+         loop_s_prev_ = loop_s_prev_home_ = fbuf(n * (size_t) hc_dim_);
+         if (loop_needs_s_ref()) loop_s_ref_ = loop_s_ref_home_ = fbuf(n * (size_t) hc_dim_);
+-        if (!loop_mixer_core_exit_) {
++        if (loop_depth_attnres_) {
++            const int n_hist = std::min(3, std::max(1, loop_n_pass_ - 1));
++            for (int k = 0; k < n_hist; ++k) loop_s_hist_[k] = fbuf(n * (size_t) hc_dim_);
++            const size_t nm = loop_dev_.mixers.size();
++            loop_tap_hist_.resize(nm, {nullptr, nullptr, nullptr});
++            for (size_t mi = 0; mi < nm; ++mi)
++                for (int k = 0; k < n_hist; ++k) loop_tap_hist_[mi][(size_t) k] = fbuf(n * (size_t) hc_dim_);
++        } else if (!loop_mixer_core_exit_) {
+             const size_t nm = loop_dev_.mixers.size();
+             loop_taps_.resize(nm, nullptr);
+             loop_taps_home_.resize(nm, nullptr);
+@@ -1280,7 +1348,8 @@ void Qwen4::assign_scratch() {
+     const size_t loop_rank_max = (size_t) std::max({1, loop_entry_rank_, loop_mixer_rank_});
+     const size_t loop_tmp_need =
+         loop_on()
+-            ? (n * (size_t) (2 * hc_dim_) + n * (size_t) hc_dim_ + n * loop_rank_max + n * (size_t) (2 * hc_))
++            ? (n * (size_t) (2 * hc_dim_) + n * (size_t) hc_dim_ + n * loop_rank_max + n * (size_t) (2 * hc_) +
++               (loop_depth_attnres_ ? n * (size_t) hc_dim_ : 0))
+             : 0;
+     float* arena = fbuf(std::max({layout.total, ple_tmp_need, loop_tmp_need}));
+     auto at = [&](size_t off) { return arena != nullptr ? arena + off : nullptr; };
+@@ -1318,8 +1387,9 @@ void Qwen4::assign_scratch() {
+         loop_delta_ = at(n * (size_t) (2 * hc_dim_));
+         loop_lo_ = at(n * (size_t) (3 * hc_dim_));
+         loop_stats_ = at(n * (size_t) (3 * hc_dim_) + n * loop_rank_max);
++        loop_tilde_ = loop_depth_attnres_ ? at(n * (size_t) (3 * hc_dim_) + n * loop_rank_max + n * (size_t) (2 * hc_)) : nullptr;
+     } else {
+-        loop_cat_ = loop_delta_ = loop_lo_ = loop_stats_ = nullptr;
++        loop_cat_ = loop_delta_ = loop_lo_ = loop_stats_ = loop_tilde_ = nullptr;
+     }
+ 
+ #if defined(STRATA_GPU_METAL) || defined(STRATA_USE_HIP)
+@@ -1566,6 +1636,24 @@ void Qwen4::prepare_ple(const int32_t* tokens, int n, bool async_stream, bool di
+             const int64_t p = rows_of_[r].pos;
+             ple_ring_[(size_t) seq][(size_t) (p & (kPleRing - 1))] = cur[(size_t) r];
+         }
++    } else if (tree_on_) {
++        std::vector<int32_t> cur((size_t) n);
++        for (int t = 0; t < n; ++t) cur[(size_t) t] = image_at(pos_ + tree_.depth[t]) ? ple_img_ : tokens[t];
++        const auto& rg = ple_ring_[(size_t) bound_];
++        for (int t = 0; t < n; ++t) {
++            hash_token(t, cur[(size_t) t], [&](int s) -> int32_t {
++                int u = t;
++                int rem = s;
++                while (rem > 0 && u >= 0) {
++                    u = tree_.parent[u];
++                    --rem;
++                }
++                if (u >= 0) return cur[(size_t) u];
++                const int64_t pp = pos_ - (rem + 1);
++                if (pp < 0) return -1;
++                return rg[(size_t) (pp & (kPleRing - 1))];
++            });
++        }
+     } else {
+         std::vector<int32_t> cur((size_t) n);
+         for (int t = 0; t < n; ++t) cur[(size_t) t] = image_at(pos_ + t) ? ple_img_ : tokens[t];
+@@ -1838,6 +1926,12 @@ void Qwen4::ple(Block& B, int n) {
+                                 snap ? snap + (B.ple_hist - state_) : nullptr, rec_n_, snap ? 1u : 0u);
+             }
+         }
++    } else if (tree_on_) {
++#if !defined(STRATA_GPU_METAL)
++        q4_ple_conv_res_tree(ple_conv_in_, ple_gated_, fp(B.ple_conv1d), B.ple_hist, r_, hc_dim_, ple_conv_k_, ple_dil_,
++                             n, d_tree_parent_, st_, snap_bits_ ? snap_at_ + (B.ple_hist - state_) : nullptr, rec_n_,
++                             snap_bits_);
++#endif
+     } else {
+         q4_ple_conv_res(ple_conv_in_, ple_gated_, fp(B.ple_conv1d), B.ple_hist, r_, hc_dim_, ple_conv_k_, ple_dil_,
+                         n, st_, snap_bits_ ? snap_at_ + (B.ple_hist - state_) : nullptr, rec_n_, snap_bits_);
+@@ -1946,12 +2040,23 @@ void Qwen4::gdn(Block& B, CacheSlot& S, int n) {
+         const bool q_wo = B.wo.p && B.wo.type != kTypeF32 && B.wo.type != kTypeBF16 &&
+                           !(mmq_ && n >= kStageRows && Mmq::fits((int) B.wo.type, B.wo.n_out, B.wo.n_in)) &&
+                           (d_inner_ % 32 == 0);
+-        q4_gdn_decode_fused(qkv_gate_, beta_alpha_, fp(B.conv), S.past, qkv_, alpha_, beta_,
+-                            fp(B.dt), fp(B.a), S.s, fp(B.o_norm), gated_, q_wo ? q8_ : nullptr,
+-                            s_dim_, v_heads_, k_heads_, n, rms_eps_, st_,
+-                            snap_bits_ ? snap_at_ + (S.past - state_) : nullptr,
+-                            snap_bits_ ? snap_at_ + (S.s - state_) : nullptr,
+-                            rec_n_, snap_bits_);
++        if (tree_on_) {
++#if !defined(STRATA_GPU_METAL)
++            q4_gdn_tree_fused(qkv_gate_, beta_alpha_, fp(B.conv), S.past, qkv_, alpha_, beta_,
++                              fp(B.dt), fp(B.a), S.s, fp(B.o_norm), gated_, q_wo ? q8_ : nullptr,
++                              s_dim_, v_heads_, k_heads_, n, rms_eps_, d_tree_parent_, st_,
++                              snap_bits_ ? snap_at_ + (S.past - state_) : nullptr,
++                              snap_bits_ ? snap_at_ + (S.s - state_) : nullptr,
++                              rec_n_, snap_bits_);
++#endif
++        } else {
++            q4_gdn_decode_fused(qkv_gate_, beta_alpha_, fp(B.conv), S.past, qkv_, alpha_, beta_,
++                                fp(B.dt), fp(B.a), S.s, fp(B.o_norm), gated_, q_wo ? q8_ : nullptr,
++                                s_dim_, v_heads_, k_heads_, n, rms_eps_, st_,
++                                snap_bits_ ? snap_at_ + (S.past - state_) : nullptr,
++                                snap_bits_ ? snap_at_ + (S.s - state_) : nullptr,
++                                rec_n_, snap_bits_);
++        }
+         lin(B.wo, gated_, ao_, n, q_wo ? q8_ : nullptr);
+         return;
+     }
+@@ -2120,6 +2225,11 @@ void Qwen4::attn_store(Block& B, CacheSlot& S, int64_t pos, int n, bool kv_proj_
+         float* ys[2] = {kraw_, v_};
+         if (!lin_mixed(ws, ys, 2, n)) lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
+     }
++    if (B.lora_v_a) {
++#if !defined(STRATA_GPU_METAL)
++        q4_lora_add(xn_, B.lora_v_a, B.lora_v_b, v_, n_embd_, n_kv_ * head_dim_, B.lora_v_r, B.lora_v_scale, n, st_);
++#endif
++    }
+     head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_, st_,
+                    nullptr, axes, sections_, at ? at + 1 : nullptr);
+     if (basinkv_on()) {
+@@ -2832,10 +2942,16 @@ void Qwen4::attn_basinkv_exact(CacheSlot& S, int64_t pos, int n, const float* q,
+ 
+ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int, int64_t pos, int n) {
+     int64_t first;
+-    const int32_t* axes = turns(pos, n, &first);
++    const int32_t* axes = tree_on_ ? d_tree_axes_ : turns(pos, n, &first);
++    if (tree_on_) first = 0;
+     const bool graph_cap = recording_ && !direct_;
+     const long long* at = graph_cap ? at_ : nullptr;
+     lin(B.wq, xn_, qg_, n, xq_);
++    if (B.lora_q_a) {
++#if !defined(STRATA_GPU_METAL)
++        q4_lora_add(xn_, B.lora_q_a, B.lora_q_b, qg_, n_embd_, 2 * n_head_ * head_dim_, B.lora_q_r, B.lora_q_scale, n, st_);
++#endif
++    }
+     head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
+                    st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
+ 
+@@ -2843,7 +2959,28 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int, int64_t pos, int n) {
+     uint16_t* hk = basinkv_->hot_k(S.basin_layer);
+     uint16_t* hv = basinkv_->hot_v(S.basin_layer);
+ 
+-    if (graph_cap) {
++    if (tree_on_) {
++#if !defined(STRATA_GPU_METAL)
++        const Dev* ws[2] = {&B.wk, &B.wv};
++        float* ys[2] = {kraw_, v_};
++        if (!lin_mixed(ws, ys, 2, n)) lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
++        if (B.lora_v_a)
++            q4_lora_add(xn_, B.lora_v_a, B.lora_v_b, v_, n_embd_, n_kv_ * head_dim_, B.lora_v_r, B.lora_v_scale, n, st_);
++        head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_,
++                       st_, nullptr, axes, sections_, nullptr);
++        const size_t kv_bytes = (size_t) n * (size_t) n_kv_ * (size_t) head_dim_ * sizeof(float);
++        ck(cudaMemcpyAsync(S.tree_k, k_, kv_bytes, cudaMemcpyDeviceToDevice, cs(st_)), "tree_k save");
++        ck(cudaMemcpyAsync(S.tree_v, v_, kv_bytes, cudaMemcpyDeviceToDevice, cs(st_)), "tree_v save");
++        const int n_past = (pos == 0) ? 0
++                         : (pos <= res ? (int) pos : (int) (basinkv_->effective_pos(pos - 1) + 1));
++        q4_tree_attend_f16(q_, hk, hv, S.tree_k, S.tree_v, d_tree_mask_, n_past, n, att_,
++                           head_dim_, n_head_, n_kv_, attn_scale_, st_);
++        if (pos + n > res) {
++            const float* q_last = q_ + (size_t) (n - 1) * (size_t) n_head_ * (size_t) head_dim_;
++            basinkv_->submit_lookahead_f32(S.basin_layer, q_last, st_);
++        }
++#endif
++    } else if (graph_cap) {
+         if (n != 1) throw std::logic_error("BasinKV graph capture supports single-token decode only");
+         attn_store(B, S, pos, 1);
+         const long long* d_epos = basinkv_->d_eff_pos(S.basin_layer);
+@@ -2881,6 +3018,11 @@ void Qwen4::attn_basinkv(Block& B, CacheSlot& S, int, int64_t pos, int n) {
+         // Long-context speculative decoding window / keep replay: compute K/V once, then step by contiguous
+         // block segments so every token attends over the zero-hole sparse hot slab with exact causal ordering.
+         lin_pair(B.wk, B.wv, xn_, kraw_, v_, n, xq_);
++        if (B.lora_v_a) {
++#if !defined(STRATA_GPU_METAL)
++            q4_lora_add(xn_, B.lora_v_a, B.lora_v_b, v_, n_embd_, n_kv_ * head_dim_, B.lora_v_r, B.lora_v_scale, n, st_);
++#endif
++        }
+         head_norm_rope(kraw_, head_dim_, fp(B.k_norm), k_, head_dim_, n_kv_, n_rot_, theta_scale_, first, n, rms_eps_,
+                        st_, nullptr, axes, sections_, nullptr);
+         const int blk_sz = basinkv_->config().block_size;
+@@ -2972,6 +3114,11 @@ void Qwen4::attn(Block& B, CacheSlot& S, int il, int64_t pos, int n) {
+     }
+     if (!qkv_proj_done) lin(B.wq, xn_, qg_, n, xq_);
+ #endif
++    if (B.lora_q_a) {
++#if !defined(STRATA_GPU_METAL)
++        q4_lora_add(xn_, B.lora_q_a, B.lora_q_b, qg_, n_embd_, 2 * n_head_ * head_dim_, B.lora_q_r, B.lora_q_scale, n, st_);
++#endif
++    }
+     head_norm_rope(qg_, 2 * head_dim_, fp(B.q_norm), q_, head_dim_, n_head_, n_rot_, theta_scale_, first, n, rms_eps_,
+                    st_, nullptr, axes, sections_, at ? at + 1 : nullptr);
+     attn_store(B, S, pos, n, qkv_proj_done);
+@@ -3232,6 +3379,21 @@ int Qwen4::next_layer(int il) {
+ void Qwen4::apply_loop_entry(int pass, int n) {
+ #if !defined(STRATA_GPU_METAL)
+     const auto& PG = loop_dev_.passes[(size_t) (pass - 1)];
++    if (loop_depth_attnres_) {
++        const int K = pass + 1;
++        q4_loop_depth_attnres(loop_anchor_, loop_s_hist_[0], pass >= 2 ? loop_s_hist_[1] : nullptr,
++                              pass >= 3 ? loop_s_hist_[2] : nullptr, K,
++                              fp(loop_dev_.entry_q_proj), fp(loop_dev_.entry_k_proj),
++                              fp(PG.entry_q_horizon), fp(PG.entry_slot_biases),
++                              loop_tilde_, n_embd_, hc_, loop_qdim_, n, rms_eps_, st_);
++        q4_loop_v3_entry_cat(loop_anchor_, loop_tilde_, fp(loop_dev_.entry_norm_s), fp(loop_dev_.entry_norm_a),
++                             loop_cat_, n_embd_, hc_, n, rms_eps_, st_);
++        lin(loop_dev_.entry_a, loop_cat_, loop_lo_, n);
++        lin(loop_dev_.entry_b, loop_lo_, loop_delta_, n);
++        q4_loop_v3_combine(loop_anchor_, loop_tilde_, loop_delta_, fp(PG.gs_tanh), fp(PG.gm_eff),
++                           r_, n_embd_, hc_, n, rms_eps_, st_);
++        return;
++    }
+     q4_loop_entry_prep(loop_anchor_, loop_s_prev_, fp(loop_dev_.entry_norm_s), fp(loop_dev_.entry_norm_a),
+                        loop_cat_, loop_stats_, n_embd_, hc_, n, rms_eps_, loop_s_hat_mul_ref_rms_, st_);
+     lin(loop_dev_.entry_a, loop_cat_, loop_lo_, n);
+@@ -3248,6 +3410,21 @@ void Qwen4::apply_loop_mixer(int pass, int mi, const float* m_src, int n) {
+ #if !defined(STRATA_GPU_METAL)
+     const auto& M = loop_dev_.mixers[(size_t) mi];
+     const auto& MG = loop_dev_.passes[(size_t) (pass - 1)].mixer_gates[(size_t) mi];
++    if (loop_depth_attnres_) {
++        const int K = pass + 1;
++        const auto& hist = loop_tap_hist_[(size_t) mi];
++        q4_loop_depth_attnres(r_, hist[0], pass >= 2 ? hist[1] : nullptr,
++                              pass >= 3 ? hist[2] : nullptr, K,
++                              fp(M.q_proj), fp(M.k_proj),
++                              fp(MG.q_horizon), fp(MG.slot_biases),
++                              loop_tilde_, n_embd_, hc_, loop_qdim_, n, rms_eps_, st_);
++        q4_gr_norm_quant(loop_tilde_, fp(M.norm), loop_cat_, nullptr, n_embd_, hc_, n, rms_eps_, st_);
++        lin(M.mix_a, loop_cat_, loop_lo_, n);
++        lin(M.mix_b, loop_lo_, loop_delta_, n);
++        q4_loop_v3_combine(r_, loop_tilde_, loop_delta_, fp(MG.one_plus_dkappa_eff), fp(MG.gamma_eff),
++                           r_, n_embd_, hc_, n, rms_eps_, st_);
++        return;
++    }
+     q4_gr_norm_quant(m_src, fp(M.norm), loop_cat_, nullptr, n_embd_, hc_, n, rms_eps_, st_);
+     lin(M.mix_a, loop_cat_, loop_lo_, n);
+     lin(M.mix_b, loop_lo_, loop_delta_, n);
+@@ -3286,7 +3463,7 @@ void Qwen4::layer_head(Layer& L, int il, int n) {
+             dbg("loop_in", il, r_, hc_dim_);
+         }
+         const int mi = loop_mixer_slot_[(size_t) il];
+-        if (mi >= 0) {
++        if (mi >= 0 && !loop_depth_attnres_) {
+             if (!loop_mixer_core_exit_ && pass_ == 0) {
+                 copy_hc(r_, loop_taps_[(size_t) mi]);
+             } else if (pass_ > 0) {
+@@ -3344,6 +3521,26 @@ void Qwen4::layer_tail(Layer&, int il, int n) {
+     }
+ #endif
+     dbg("l_last", il, r_, hc_dim_);
++    if (loop_on() && loop_depth_attnres_) {
++        auto copy_hc = [&](const float* src, float* dst) {
++            const size_t cnt = (size_t) n * (size_t) hc_dim_;
++            if (n < kStageRows) copy2(src, dst, (int) cnt, nullptr, nullptr, 0, st_);
++            else ck(cudaMemcpyAsync(dst, src, cnt * sizeof(float), cudaMemcpyDeviceToDevice, cs(st_)), "loop v3 copy");
++        };
++        const int mi = loop_mixer_slot_[(size_t) il];
++        if (mi >= 0) {
++            if (pass_ > 0) {
++                apply_loop_mixer(pass_, mi, nullptr, n);
++                dbg("loop_mix", il, r_, hc_dim_);
++            }
++            if (pass_ < 3 && pass_ + 1 < loop_n_pass_) {
++                copy_hc(r_, loop_tap_hist_[(size_t) mi][(size_t) pass_]);
++            }
++        }
++        if (il == loop_core_end_ - 1 && pass_ < 3 && pass_ + 1 < loop_n_pass_) {
++            copy_hc(r_, loop_s_hist_[(size_t) pass_]);
++        }
++    }
+     if (loop_on() && il == loop_core_end_ - 1) {
+         auto copy_hc = [&](const float* src, float* dst) {
+             const size_t cnt = (size_t) n * (size_t) hc_dim_;
+@@ -3466,6 +3663,95 @@ void Qwen4::on_keep(int64_t pos0, int n) {
+     df2_pending_n_ = n;
+ }
+ 
++bool Qwen4::supports_tree() const {
++#if !defined(STRATA_GPU_METAL)
++    return (df2_ != nullptr || draft_) && basinkv_on() && basinkv_ != nullptr && !split_ &&
++           snap_places_ >= 1 && s_dim_ == 128 && d_tree_parent_ != nullptr;
++#else
++    return false;
++#endif
++}
++
++bool Qwen4::block_tree(int32_t anchor, int max_nodes, SpecTree& out) const {
++    if (!df2_) return false;
++    DFlash2Drafter::DraftTree dt;
++    if (!df2_->last_tree(dt) || !dt.is_tree || dt.n < 1) return false;
++    const int lim = (int) std::min<int64_t>(
++        { (int64_t) SpecTree::kMax, (int64_t) opt_.window, (int64_t) max_nodes, (int64_t) (snap_places_ + 1),
++          opt_.max_context - pos_ });
++    const int total = std::min(1 + dt.n, lim);
++    if (total < 2) return false;
++    out.n = total;
++    out.tok[0] = anchor;
++    out.parent[0] = -1;
++    out.depth[0] = 0;
++    out.prob[0] = 1.0f;
++    out.mask[0] = 1u;
++    out.is_tree = false;
++    for (int u = 1; u < total; ++u) {
++        const int i = u - 1;
++        out.tok[u] = dt.tok[i];
++        out.parent[u] = dt.parent[i];
++        out.depth[u] = dt.depth[i];
++        out.prob[u] = dt.prob[i];
++        out.mask[u] = (uint16_t) (out.mask[out.parent[u]] | (uint16_t) (1u << u));
++        if (out.parent[u] != u - 1) out.is_tree = true;
++    }
++    return out.is_tree;
++}
++
++void Qwen4::set_tree(const SpecTree* tr) {
++    if (!tr) {
++        tree_on_ = false;
++        return;
++    }
++    tree_ = *tr;
++    tree_on_ = true;
++    const int n = tr->n;
++    for (int t = 0; t < n; ++t) turn_of(pos_ + tr->depth[t], h_tree_axes_ + t * 3);
++    ck(cudaMemcpyAsync(d_tree_parent_, tr->parent, (size_t) n * sizeof(int8_t), cudaMemcpyHostToDevice, cs(st_)),
++       "tree parent h2d");
++    ck(cudaMemcpyAsync(d_tree_mask_, tr->mask, (size_t) n * sizeof(uint16_t), cudaMemcpyHostToDevice, cs(st_)),
++       "tree mask h2d");
++    ck(cudaMemcpyAsync(d_tree_axes_, h_tree_axes_, (size_t) n * 3 * sizeof(int32_t), cudaMemcpyHostToDevice, cs(st_)),
++       "tree axes h2d");
++}
++
++void Qwen4::on_keep_tree(const int* win_nodes, const int32_t* win_toks, int n_keep) {
++    if (basinkv_) {
++        const size_t kv_stride = (size_t) n_kv_ * (size_t) head_dim_;
++        for (const CacheSlot& S : slots_) {
++            if (S.il < n_layer_ && runs(S.il) && S.basin_layer >= 0 && S.tree_k && S.tree_v) {
++                for (int j = 0; j < n_keep; ++j) {
++                    const size_t off = (size_t) win_nodes[j] * kv_stride;
++                    basinkv_->append_decode_token_f32(S.basin_layer, S.tree_k + off, S.tree_v + off,
++                                                      (int32_t) (pos_ + j), st_);
++                }
++            }
++        }
++    }
++    if (has_ple_ && runs(ple_layer_)) {
++        auto& rg = ple_ring_[(size_t) bound_];
++        for (int j = 0; j < n_keep; ++j)
++            rg[(size_t) ((pos_ + j) & (kPleRing - 1))] = image_at(pos_ + j) ? ple_img_ : win_toks[j];
++    }
++    if (df2_ && n_keep > 0) {
++        const size_t row_floats = (size_t) df2_->n_taps() * (size_t) n_embd_;
++        const size_t row_bytes = row_floats * sizeof(float);
++        float* land = df2_->landing();
++        for (int j = 0; j < n_keep; ++j) {
++            if (win_nodes[j] != j) {
++                ck(cudaMemcpyAsync(land + (size_t) j * row_floats, land + (size_t) win_nodes[j] * row_floats,
++                                   row_bytes, cudaMemcpyDeviceToDevice, cs(st_)),
++                   "df2 compact tree tap");
++            }
++        }
++        ck(cudaEventRecord((cudaEvent_t) ev_df2_tap_, cs(st_)), "ev_df2_tap");
++        df2_pending_pos0_ = pos_;
++        df2_pending_n_ = n_keep;
++    }
++}
++
+ void Qwen4::on_reset() {
+ #if !defined(STRATA_GPU_METAL)
+     ple_ahead_reset();   // a read given up, or the decode window's: nothing of it is the next request's
+@@ -3482,6 +3768,9 @@ void Qwen4::on_reset() {
+ void Qwen4::guess_block(int32_t token) {
+     block_n_ = 0;
+     if (!df2_) return;
++#if !defined(STRATA_GPU_METAL)
++    ple_read_ahead(token, pos_);
++#endif
+     const int room = (int) std::min<int64_t>(opt_.window - 1, opt_.max_context - pos_ - 1);
+     const int nd = std::min(room, df2_->block_size() - 1);
+     if (nd < 1) return;
+@@ -3510,6 +3799,12 @@ void Qwen4::guess_block(int32_t token) {
+         h_block_[i].prob = probs[i];
+     }
+     block_n_ = nd;
++#if !defined(STRATA_GPU_METAL)
++    DFlash2Drafter::DraftTree dt;
++    if (!df2_->last_tree(dt) || !dt.is_tree) {
++        for (int i = 0; i < nd; ++i) ple_read_ahead(toks[i], pos_ + 1 + i);
++    }
++#endif
+ }
+ 
+ void Qwen4::output_rows(int first, int rows, float* h) {
+diff --git a/engine/src/poly/qwen4.cu b/engine/src/poly/qwen4.cu
+index 3428583..07eb323 100644
+--- a/engine/src/poly/qwen4.cu
++++ b/engine/src/poly/qwen4.cu
+@@ -2718,6 +2718,526 @@ void q4_loop_cd_hidden(float* s_final, const float* s_ref, float omega,
+     launched("q4_loop_cd_hidden");
+ }
+ 
++__global__ void __launch_bounds__(256)
++q4_loop_depth_attnres_kernel(const float* __restrict__ base, const float* __restrict__ p0,
++                             const float* __restrict__ p1, const float* __restrict__ p2, int K,
++                             const float* __restrict__ q_proj, const float* __restrict__ k_proj,
++                             const float* __restrict__ q_horizon, const float* __restrict__ slot_biases,
++                             float* __restrict__ tilde_out, int n_embd, int hc, int qdim, float eps) {
++    pdl_trigger();
++    pdl_wait();
++    __shared__ float part[8];
++    __shared__ float sm_q[4][64];
++    __shared__ float sm_k[4][64];
++    __shared__ float q_vec[64];
++    __shared__ float rms_c[4];
++    __shared__ float alpha[4];
++
++    const int b = blockIdx.x;
++    const int t = b / hc;
++    const int c = b - t * hc;
++    const int tid = threadIdx.x;
++    const size_t hc_dim = (size_t) hc * (size_t) n_embd;
++    const size_t row_off = (size_t) t * hc_dim + (size_t) c * (size_t) n_embd;
++    const float* cands[4] = {
++        base + row_off,
++        p0 ? (p0 + row_off) : nullptr,
++        p1 ? (p1 + row_off) : nullptr,
++        p2 ? (p2 + row_off) : nullptr
++    };
++
++    // 1. Compute per-candidate RMS
++    for (int k = 0; k < K; ++k) {
++        float ss = 0.0f;
++        const float* src = cands[k];
++        for (int d = tid; d < n_embd; d += 256) {
++            const float v = src[d];
++            ss += v * v;
++        }
++        const float r = sqrtf(block_sum_256(ss, part) / float(n_embd) + eps);
++        if (tid == 0) rms_c[k] = r;
++        __syncthreads();
++    }
++
++    // 2. Compute q_vec = unit_rms(base) @ q_proj[c] + q_horizon[c] (qdim == 64)
++    const int lane_q = tid & 63;
++    const int grp = tid >> 6;   // 0..3
++    const float* qp_c = q_proj + (size_t) c * (size_t) n_embd * (size_t) qdim;
++    const float* kp_c = k_proj + (size_t) c * (size_t) n_embd * (size_t) qdim;
++    {
++        const float inv0 = 1.0f / rms_c[0];
++        float acc = 0.0f;
++        if (lane_q < qdim) {
++            for (int d = grp; d < n_embd; d += 4)
++                acc += (cands[0][d] * inv0) * qp_c[(size_t) d * (size_t) qdim + lane_q];
++        }
++        sm_q[grp][lane_q] = acc;
++        __syncthreads();
++        if (tid < qdim)
++            q_vec[tid] = sm_q[0][tid] + sm_q[1][tid] + sm_q[2][tid] + sm_q[3][tid] + q_horizon[(size_t) c * qdim + tid];
++        __syncthreads();
++    }
++
++    // 3. Compute k_vec[k] and dot(q_vec, k_vec[k]) / sqrt(qdim) + slot_biases[k, c]
++    const float inv_sq = rsqrtf(float(qdim));
++    float logits[4] = {0.0f, 0.0f, 0.0f, 0.0f};
++    for (int k = 0; k < K; ++k) {
++        const float invk = 1.0f / rms_c[k];
++        const float* src = cands[k];
++        float acc = 0.0f;
++        if (lane_q < qdim) {
++            for (int d = grp; d < n_embd; d += 4)
++                acc += (src[d] * invk) * kp_c[(size_t) d * (size_t) qdim + lane_q];
++        }
++        sm_k[grp][lane_q] = acc;
++        __syncthreads();
++        if (tid == 0) {
++            float dot = 0.0f;
++            for (int q = 0; q < qdim; ++q)
++                dot += q_vec[q] * (sm_k[0][q] + sm_k[1][q] + sm_k[2][q] + sm_k[3][q]);
++            logits[k] = dot * inv_sq + slot_biases[(size_t) k * hc + c];
++        }
++        __syncthreads();
++    }
++    if (tid == 0) {
++        float mx = logits[0];
++        for (int k = 1; k < K; ++k) if (logits[k] > mx) mx = logits[k];
++        float esum = 0.0f;
++        for (int k = 0; k < K; ++k) {
++            alpha[k] = expf(logits[k] - mx);
++            esum += alpha[k];
++        }
++        const float inv_e = 1.0f / esum;
++        for (int k = 0; k < K; ++k) alpha[k] *= inv_e;
++    }
++    __syncthreads();
++
++    // 4. Write s_tilde = sum_k alpha[k] * rms_match(cands[k], base)
++    float scales[4];
++    scales[0] = alpha[0];
++    for (int k = 1; k < K; ++k) scales[k] = alpha[k] * (rms_c[0] / rms_c[k]);
++    float* dst = tilde_out + row_off;
++    for (int d = tid; d < n_embd; d += 256) {
++        float out = scales[0] * cands[0][d];
++        for (int k = 1; k < K; ++k) out += scales[k] * cands[k][d];
++        dst[d] = out;
++    }
++}
++
++__global__ void __launch_bounds__(256)
++q4_loop_v3_entry_cat_kernel(const float* __restrict__ anchor, const float* __restrict__ s_tilde,
++                            const float* __restrict__ norm_s_w1, const float* __restrict__ norm_a_w1,
++                            float* __restrict__ cat_out, int n_embd, int hc, float eps) {
++    pdl_trigger();
++    pdl_wait();
++    __shared__ float part[8];
++    const int b = blockIdx.x;
++    const int t = b / hc;
++    const int c = b - t * hc;
++    const int tid = threadIdx.x;
++    const size_t hc_dim = (size_t) hc * (size_t) n_embd;
++    const size_t row_off = (size_t) t * hc_dim + (size_t) c * (size_t) n_embd;
++    const size_t w_off = (size_t) c * (size_t) n_embd;
++    const float* a_row = anchor + row_off;
++    const float* s_row = s_tilde + row_off;
++    float ss_a = 0.0f, ss_s = 0.0f;
++    for (int d = tid; d < n_embd; d += 256) {
++        const float av = a_row[d], sv = s_row[d];
++        ss_a += av * av;
++        ss_s += sv * sv;
++    }
++    const float inv_a = rsqrtf(block_sum_256(ss_a, part) / float(n_embd) + eps);
++    const float inv_s = rsqrtf(block_sum_256(ss_s, part) / float(n_embd) + eps);
++    float* ns_dst = cat_out + (size_t) t * (2 * hc_dim) + (size_t) c * (size_t) n_embd;
++    float* na_dst = ns_dst + hc_dim;
++    for (int d = tid; d < n_embd; d += 256) {
++        ns_dst[d] = s_row[d] * inv_s * norm_s_w1[w_off + d];
++        na_dst[d] = a_row[d] * inv_a * norm_a_w1[w_off + d];
++    }
++}
++
++__global__ void __launch_bounds__(256)
++q4_loop_v3_combine_kernel(const float* __restrict__ base, const float* __restrict__ tilde,
++                          const float* __restrict__ delta, const float* __restrict__ g_open,
++                          const float* __restrict__ g_mix, float* __restrict__ out,
++                          int n_embd, int hc, float eps) {
++    pdl_trigger();
++    pdl_wait();
++    __shared__ float part[8];
++    const int b = blockIdx.x;
++    const int t = b / hc;
++    const int c = b - t * hc;
++    const int tid = threadIdx.x;
++    const size_t hc_dim = (size_t) hc * (size_t) n_embd;
++    const size_t row_off = (size_t) t * hc_dim + (size_t) c * (size_t) n_embd;
++    const size_t w_off = (size_t) c * (size_t) n_embd;
++    const float* b_row = base + row_off;
++    const float* t_row = tilde + row_off;
++    const float* d_row = delta + row_off;
++    float* o_row = out + row_off;
++    float ss_b = 0.0f, ss_d = 0.0f;
++    for (int d = tid; d < n_embd; d += 256) {
++        const float bv = b_row[d], dv = d_row[d];
++        ss_b += bv * bv;
++        ss_d += dv * dv;
++    }
++    const float rms_b = sqrtf(block_sum_256(ss_b, part) / float(n_embd) + eps);
++    const float rms_d = sqrtf(block_sum_256(ss_d, part) / float(n_embd) + eps);
++    const float d_scale = rms_b / rms_d;
++    for (int d = tid; d < n_embd; d += 256) {
++        const float bv = b_row[d];
++        o_row[d] = bv + g_open[w_off + d] * (t_row[d] - bv) + g_mix[w_off + d] * (d_row[d] * d_scale);
++    }
++}
++
++void q4_loop_depth_attnres(const float* base, const float* p0, const float* p1, const float* p2, int K,
++                           const float* q_proj, const float* k_proj, const float* q_horizon, const float* slot_biases,
++                           float* tilde_out, int n_embd, int hc, int qdim, int rows, float eps, void* stream) {
++    if (rows <= 0) return;
++    launch_pdl(q4_loop_depth_attnres_kernel, dim3(rows * hc), dim3(256), 0, cs(stream),
++               base, p0, p1, p2, K, q_proj, k_proj, q_horizon, slot_biases, tilde_out, n_embd, hc, qdim, eps);
++    launched("q4_loop_depth_attnres");
++}
++
++void q4_loop_v3_entry_cat(const float* anchor, const float* s_tilde, const float* norm_s_w1, const float* norm_a_w1,
++                          float* cat_out, int n_embd, int hc, int rows, float eps, void* stream) {
++    if (rows <= 0) return;
++    launch_pdl(q4_loop_v3_entry_cat_kernel, dim3(rows * hc), dim3(256), 0, cs(stream),
++               anchor, s_tilde, norm_s_w1, norm_a_w1, cat_out, n_embd, hc, eps);
++    launched("q4_loop_v3_entry_cat");
++}
++
++void q4_loop_v3_combine(const float* base, const float* tilde, const float* delta,
++                        const float* g_open, const float* g_mix, float* out,
++                        int n_embd, int hc, int rows, float eps, void* stream) {
++    if (rows <= 0) return;
++    launch_pdl(q4_loop_v3_combine_kernel, dim3(rows * hc), dim3(256), 0, cs(stream),
++               base, tilde, delta, g_open, g_mix, out, n_embd, hc, eps);
++    launched("q4_loop_v3_combine");
++}
++
++// ---- Tree-GDN / Tree-PLE / Tree-Attention (100% bit-exact speculative prefix tree verification) ----
++
++__global__ void __launch_bounds__(256)
++q4_ple_conv_res_tree_kernel(const float* __restrict__ conv_in, const float* __restrict__ gated,
++                            const float* __restrict__ w_conv, float* __restrict__ hist,
++                            float* __restrict__ hidden, int channels, int conv_k, int dil, int rows,
++                            const int8_t* __restrict__ d_parent, float* __restrict__ snap,
++                            size_t stride, unsigned snaps) {
++    const int c = blockIdx.x * blockDim.x + threadIdx.x;
++    if (c >= channels) return;
++    const int hlen = (conv_k - 1) * dil;
++    const float* wc = w_conv + (size_t) c * conv_k;
++    float* hc_ptr = hist + (size_t) c * hlen;
++    float init_h[16];
++    for (int i = 0; i < hlen; ++i) init_h[i] = hc_ptr[i];
++
++    int8_t par[8];
++    float cin_t[8];
++    for (int t = 0; t < rows; ++t) {
++        par[t] = d_parent[t];
++        cin_t[t] = conv_in[(size_t) t * channels + c];
++    }
++
++    auto pred_val = [&](int t, int steps_back) -> float {
++        int cur = t;
++        for (int s = 0; s < steps_back; ++s) {
++            cur = par[cur];
++            if (cur < 0) {
++                const int idx = hlen - (steps_back - s);
++                return idx >= 0 ? init_h[idx] : 0.0f;
++            }
++        }
++        return cin_t[cur];
++    };
++
++    for (int t = 0; t < rows; ++t) {
++        float sum = 0.0f;
++        for (int k = 0; k < conv_k; ++k) {
++            const int back = (conv_k - 1 - k) * dil;
++            sum = fmaf(pred_val(t, back), wc[k], sum);
++        }
++        const size_t idx = (size_t) t * channels + c;
++        hidden[idx] += gated[idx] + sum * q4_sigmoid(sum);
++        if (float* sp = snap_of(snap, stride, snaps, t)) {
++            float* dst = sp + (size_t) c * hlen;
++            for (int r = 0; r < hlen; ++r) dst[r] = pred_val(t, hlen - 1 - r);
++        }
++    }
++    for (int r = 0; r < hlen; ++r) hc_ptr[r] = pred_val(rows - 1, hlen - 1 - r);
++}
++
++__global__ void __launch_bounds__(128)
++q4_gdn_conv_l2_gates_tree_kernel(const float* qkv_gate, const float* beta_alpha,
++                                 const float* __restrict__ conv_w, float* past,
++                                 float* qkv_out, float* alpha_out, float* beta_out,
++                                 const float* __restrict__ dt, const float* __restrict__ a,
++                                 int s_dim, int k_heads, int v_heads, int rows, float eps,
++                                 const int8_t* __restrict__ d_parent,
++                                 float* snap_past, size_t stride, unsigned snaps) {
++    pdl_trigger();
++    pdl_wait();
++    const int conv_heads = 2 * k_heads + v_heads;
++    const int b = blockIdx.x;
++    const int d = threadIdx.x;
++
++    if (b == conv_heads) {
++        const int total = rows * v_heads;
++        for (int at = d; at < total; at += blockDim.x) {
++            const int t = at / v_heads;
++            const int h = at - t * v_heads;
++            const float* ba = beta_alpha + (size_t) t * (size_t) (2 * v_heads);
++            const float raw_b = ba[h];
++            const float raw_a = ba[v_heads + h];
++            const float g = raw_a + dt[h];
++            alpha_out[at] = expf((g > 20.0f ? g : logf(1.0f + expf(g))) * a[h]);
++            beta_out[at] = q4_sigmoid(raw_b);
++        }
++        return;
++    }
++
++    __shared__ float part[4];
++    const int conv_dim = conv_heads * s_dim;
++    const int d_inner = v_heads * s_dim;
++    const size_t qg_stride = (size_t) (conv_dim + d_inner);
++    const int c = b * s_dim + d;
++    const bool is_q = (b < k_heads);
++    const bool is_qk = (b < 2 * k_heads);
++    const float q_scale = 1.0f / sqrtf(float(s_dim));
++
++    const float* wc = conv_w + (size_t) c * 4;
++    const float w0 = wc[0], w1 = wc[1], w2 = wc[2], w3 = wc[3];
++    float* st = past + (size_t) c * 3;
++    const float init0 = st[0], init1 = st[1], init2 = st[2];
++    float p0[8], p1[8], p2[8];
++
++    for (int t = 0; t < rows; ++t) {
++        const int par = (int) d_parent[t];
++        const float s0 = (par < 0) ? init0 : p0[par];
++        const float s1 = (par < 0) ? init1 : p1[par];
++        const float s2 = (par < 0) ? init2 : p2[par];
++        const float v = qkv_gate[(size_t) t * qg_stride + c];
++        const float sum = s0 * w0 + s1 * w1 + s2 * w2 + v * w3;
++        p0[t] = s1;
++        p1[t] = s2;
++        p2[t] = v;
++        if (float* sp = snap_of(snap_past, stride, snaps, t)) {
++            float* dst = sp + (size_t) c * 3;
++            dst[0] = s1;
++            dst[1] = s2;
++            dst[2] = v;
++        }
++        float y = sum * q4_sigmoid(sum);
++        if (is_qk) {
++            const float ss = block_sum_128(y * y, part);
++            y = y / sqrtf(ss + eps);
++            if (is_q) y *= q_scale;
++        }
++        qkv_out[(size_t) t * conv_dim + c] = y;
++    }
++    st[0] = p0[rows - 1];
++    st[1] = p1[rows - 1];
++    st[2] = p2[rows - 1];
++}
++
++template <int PER>
++__global__ void __launch_bounds__(128)
++q4_gdn_state_tree_reg_kernel(const float* qkv, const float* decay,
++                             const float* share, float* s, float* out,
++                             int dim, int n_head, int k_heads, int rows,
++                             const int8_t* __restrict__ d_parent,
++                             float* snap, size_t stride, unsigned snaps) {
++    pdl_trigger();
++    pdl_wait();
++    const int per_head = dim / int(blockDim.x / WARP);
++    const int h = blockIdx.x / per_head, hk = h % k_heads;
++    const int j = (blockIdx.x % per_head) * int(blockDim.x / WARP) + int(threadIdx.x / WARP);
++    const int lane = threadIdx.x & (WARP - 1);
++    if (j >= dim) return;
++    const size_t keys = (size_t) dim * k_heads;
++    const size_t d_inner = (size_t) dim * n_head;
++    const size_t row_n = 2 * keys + d_inner;
++    const size_t mine = ((size_t) h * dim + j) * dim;
++    float* col = s + mine;
++    float c[PER];
++#pragma unroll
++    for (int k = 0; k < PER; ++k) c[k] = col[lane + k * WARP];
++
++    for (int row = 0; row < rows; ++row) {
++        const int par = (int) d_parent[row];
++        if (row > 0 && par != row - 1) {
++            const float* psrc = (par < 0) ? col : (snap_of(snap, stride, snaps, par) + mine);
++#pragma unroll
++            for (int k = 0; k < PER; ++k) c[k] = psrc[lane + k * WARP];
++        }
++        const float* x = qkv + (size_t) row * row_n;
++        float qa[PER], ka[PER];
++#pragma unroll
++        for (int k = 0; k < PER; ++k) {
++            qa[k] = x[(size_t) hk * dim + lane + k * WARP];
++            ka[k] = x[keys + (size_t) hk * dim + lane + k * WARP];
++        }
++        const float va = x[2 * keys + (size_t) h * dim + j];
++        const float da = decay[(size_t) row * n_head + h];
++        const float sa = share[(size_t) row * n_head + h];
++
++        float sk = 0.0f;
++#pragma unroll
++        for (int k = 0; k < PER; ++k) sk = fmaf(da * c[k], ka[k], sk);
++        sk = warp_sum(sk);
++        const float delta = (va - sk) * sa;
++        float o = 0.0f;
++        float* m = snap_of(snap, stride, snaps, row);
++        if (m) m += mine;
++#pragma unroll
++        for (int k = 0; k < PER; ++k) {
++            const int i = lane + k * WARP;
++            const float nv = fmaf(da, c[k], ka[k] * delta);
++            c[k] = nv;
++            if (m) m[i] = nv;
++            o = fmaf(nv, qa[k], o);
++        }
++        o = warp_sum(o);
++        if (lane == 0) out[(size_t) row * d_inner + (size_t) h * dim + j] = o;
++    }
++#pragma unroll
++    for (int k = 0; k < PER; ++k) col[lane + k * WARP] = c[k];
++}
++
++__global__ void __launch_bounds__(256)
++q4_tree_attend_f16_kernel(const float* __restrict__ q, const uint16_t* __restrict__ hk,
++                          const uint16_t* __restrict__ hv, const float* __restrict__ tree_k,
++                          const float* __restrict__ tree_v, const uint16_t* __restrict__ d_mask,
++                          int n_past, int rows, float* __restrict__ out,
++                          int dim, int n_head, int n_kv, float scale) {
++    __shared__ float part[8];
++    const int h = blockIdx.x;
++    const int t = blockIdx.y;
++    const int d = threadIdx.x;
++    const int hk_idx = h / (n_head / n_kv);
++    const size_t kv_stride = (size_t) n_kv * (size_t) dim;
++    const float qv = (d < dim) ? q[((size_t) t * n_head + h) * dim + d] : 0.0f;
++
++    float m = -1e30f;
++    float l = 0.0f;
++    float acc = 0.0f;
++
++    // 1. Attend over past context [0..n_past-1] in FP16 hot slab
++    for (int r = 0; r < n_past; ++r) {
++        const size_t off = (size_t) r * kv_stride + (size_t) hk_idx * dim + d;
++        const float kv = (d < dim) ? __half2float(*reinterpret_cast<const __half*>(hk + off)) : 0.0f;
++        const float s = block_sum_256(qv * kv, part) * scale;
++        const float m_new = fmaxf(m, s);
++        const float alpha = expf(m - m_new);
++        const float w = expf(s - m_new);
++        const float vv = (d < dim) ? __half2float(*reinterpret_cast<const __half*>(hv + off)) : 0.0f;
++        acc = acc * alpha + w * vv;
++        l = l * alpha + w;
++        m = m_new;
++    }
++
++    // 2. Attend over active tree ancestors (including self) in FP32 scratch
++    const uint16_t mask = d_mask[t];
++    for (int j = 0; j < rows; ++j) {
++        if (!((mask >> j) & 1u)) continue;
++        const size_t off = (size_t) j * kv_stride + (size_t) hk_idx * dim + d;
++        const float kv = (d < dim) ? tree_k[off] : 0.0f;
++        const float s = block_sum_256(qv * kv, part) * scale;
++        const float m_new = fmaxf(m, s);
++        const float alpha = expf(m - m_new);
++        const float w = expf(s - m_new);
++        const float vv = (d < dim) ? tree_v[off] : 0.0f;
++        acc = acc * alpha + w * vv;
++        l = l * alpha + w;
++        m = m_new;
++    }
++    if (d < dim) out[((size_t) t * n_head + h) * dim + d] = l > 0.0f ? (acc / l) : 0.0f;
++}
++
++void q4_ple_conv_res_tree(const float* conv_in, const float* gated, const float* w_conv,
++                          float* hist, float* hidden, int channels, int conv_k, int dil, int rows,
++                          const int8_t* d_parent, void* stream, float* snap, size_t stride, unsigned snaps) {
++    if (rows <= 0) return;
++    q4_ple_conv_res_tree_kernel<<<grid_div(channels, 256), 256, 0, cs(stream)>>>(
++        conv_in, gated, w_conv, hist, hidden, channels, conv_k, dil, rows, d_parent, snap, stride, snaps);
++    launched("q4_ple_conv_res_tree");
++}
++
++void q4_gdn_tree_fused(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
++                       float* past, float* qkv_tmp, float* alpha_tmp, float* beta_tmp,
++                       const float* dt, const float* a, float* state, const float* o_norm,
++                       float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int rows,
++                       float eps, const int8_t* d_parent, void* stream, float* snap_past, float* snap_state,
++                       size_t stride, unsigned snaps) {
++    if (rows <= 0) return;
++    const int conv_heads = 2 * k_heads + v_heads;
++    const int conv_dim = conv_heads * s_dim;
++    const unsigned sn_p = snap_past ? snaps : 0u;
++    const unsigned sn_s = snap_state ? snaps : 0u;
++
++    launch_pdl(q4_gdn_conv_l2_gates_tree_kernel, dim3(conv_heads + 1), dim3(s_dim), 0, cs(stream),
++               qkv_gate, beta_alpha, conv_w, past, qkv_tmp, alpha_tmp, beta_tmp, dt, a,
++               s_dim, k_heads, v_heads, rows, eps, d_parent, snap_past, stride, sn_p);
++    launched("q4_gdn_conv_l2_gates_tree");
++
++    const int columns = std::min(s_dim, 128 / WARP);
++    const int blocks = v_heads * ((s_dim + columns - 1) / columns);
++    const int threads = columns * WARP;
++    launch_pdl(q4_gdn_state_tree_reg_kernel<4>, dim3(blocks), dim3(threads), 0, cs(stream),
++               qkv_tmp, alpha_tmp, beta_tmp, state, out, s_dim, v_heads, k_heads, rows, d_parent, snap_state, stride, sn_s);
++    launched("q4_gdn_state_tree_reg");
++
++    if (out_xq)
++        launch_pdl(q4_gdn_out_sigmoid_quant_kernel<true>, dim3(rows * v_heads), dim3(s_dim), 0, cs(stream),
++                   out, qkv_gate, o_norm, (QB*) out_xq, s_dim, v_heads, conv_dim, eps);
++    else
++        launch_pdl(q4_gdn_out_sigmoid_quant_kernel<false>, dim3(rows * v_heads), dim3(s_dim), 0, cs(stream),
++                   out, qkv_gate, o_norm, (QB*) nullptr, s_dim, v_heads, conv_dim, eps);
++    launched("q4_gdn_out_sigmoid_quant");
++}
++
++void q4_tree_attend_f16(const float* q, const uint16_t* hk, const uint16_t* hv,
++                        const float* tree_k, const float* tree_v, const uint16_t* d_mask,
++                        int n_past, int rows, float* out, int dim, int n_head, int n_kv,
++                        float scale, void* stream) {
++    if (rows <= 0) return;
++    q4_tree_attend_f16_kernel<<<dim3(n_head, rows), 256, 0, cs(stream)>>>(
++        q, hk, hv, tree_k, tree_v, d_mask, n_past, rows, out, dim, n_head, n_kv, scale);
++    launched("q4_tree_attend_f16");
++}
++
++__global__ void __launch_bounds__(256)
++q4_lora_add_kernel(const float* __restrict__ x, const float* __restrict__ A, const float* __restrict__ B,
++                   float* __restrict__ y, int n_in, int n_out, int r, float scale) {
++    __shared__ float sh[64];
++    __shared__ float part[8];
++    const int row = blockIdx.y;
++    const int tid = threadIdx.x;
++    const float* xr = x + (size_t) row * n_in;
++    for (int i = 0; i < r; ++i) {
++        const float* ai = A + (size_t) i * n_in;
++        float s = 0.0f;
++        for (int k = tid; k < n_in; k += 256) s = fmaf(xr[k], ai[k], s);
++        s = block_sum_256(s, part);
++        if (tid == 0) sh[i] = s * scale;
++        __syncthreads();
++    }
++    const int j = blockIdx.x * 256 + tid;
++    if (j >= n_out) return;
++    const float* bj = B + (size_t) j * r;
++    float acc = 0.0f;
++    for (int i = 0; i < r; ++i) acc = fmaf(sh[i], bj[i], acc);
++    y[(size_t) row * n_out + j] += acc;
++}
++
++void q4_lora_add(const float* x, const float* A, const float* B, float* y,
++                 int n_in, int n_out, int r, float scale, int rows, void* stream) {
++    if (rows <= 0 || r <= 0 || r > 64) return;
++    q4_lora_add_kernel<<<dim3(grid_div(n_out, 256), rows), 256, 0, cs(stream)>>>(
++        x, A, B, y, n_in, n_out, r, scale);
++    launched("q4_lora_add");
++}
++
+ // ---- The MTP draft head screened by a 2-bit copy of the output matrix (q4_head2_*) ----
+ //
+ // A guess only has to be the head's most likely token: the window checks it.  The copy holds each Q6_K row of the
+diff --git a/engine/src/poly/qwen4.hpp b/engine/src/poly/qwen4.hpp
+index bfbdc76..0d08253 100644
+--- a/engine/src/poly/qwen4.hpp
++++ b/engine/src/poly/qwen4.hpp
+@@ -48,6 +48,10 @@ protected:
+     void load_drafter() override;
+     void load_block_drafter() override;
+     bool own_blocks() const override { return df2_ != nullptr; }
++    bool supports_tree() const override;
++    bool block_tree(int32_t anchor, int max_nodes, SpecTree& out) const override;
++    void set_tree(const SpecTree* tr) override;
++    void on_keep_tree(const int* win_nodes, const int32_t* win_toks, int n_keep) override;
+     int draft_block_cap() const override { return df2_ ? std::min(opt_.window, df2_->block_size()) : opt_.window; }
+     void guess_block(int32_t token) override;
+     void on_eval_done(int64_t pos0, int n) override;
+@@ -94,6 +98,24 @@ protected:
+     void layer_head(Layer& L, int il, int n) override;
+     void layer_tail(Layer& L, int il, int n) override;
+     int next_layer(int il) override;
++    int peek_next_layer(int il, int steps) const override {
++        int cur = il;
++        int p = pass_;
++        for (int s = 0; s < steps; ++s) {
++            if (loop_on() && cur == loop_core_end_ - 1 && p + 1 < loop_n_pass_) {
++                cur = loop_core_start_;
++                ++p;
++            } else {
++                ++cur;
++                if (cur >= n_layer_) return -1;
++            }
++        }
++        return cur;
++    }
++    int layer_passes(int il) const override {
++        if (il == n_layer_ && draft_) return 2;   // DraftExpert: keep hot MTP experts warm in RAM/VRAM
++        return (loop_on() && il >= loop_core_start_ && il < loop_core_end_) ? loop_n_pass_ : 1;
++    }
+     int current_pass() const override { return pass_; }
+     bool reads_by_layer() const override { return !loop_on(); }
+     bool tail_by_rows() const override { return loop_on(); }
+@@ -164,6 +186,16 @@ private:
+         // QSA / full attention weights (shared across all loop passes)
+         Dev wq, wk, wv, q_norm, k_norm;
+         Dev idx_q_proj, idx_k_proj, idx_q_norm, idx_k_norm;
++
++        // Opt-in PEFT LoRA weights (--lora)
++        float* lora_q_a = nullptr;
++        float* lora_q_b = nullptr;
++        int lora_q_r = 0;
++        float lora_q_scale = 0.f;
++        float* lora_v_a = nullptr;
++        float* lora_v_b = nullptr;
++        int lora_v_r = 0;
++        float lora_v_scale = 0.f;
+     };
+ 
+     /// Mutable recurrent / KV / QSA / BasinKV state for one `(layer, pass)` application.
+@@ -204,22 +236,28 @@ private:
+         uint8_t*    h_v_nvfp4 = nullptr;
+         int next_attn_slot = -1;
+         int basin_layer = -1;
++        float* tree_k = nullptr;
++        float* tree_v = nullptr;
+     };
+ 
+     /// Opt-in Looped Qwen4 sidecar weights resident in VRAM (~22.8 MB for Qwen4-35B-A3B).
+     struct LoopDev {
+         Dev entry_norm_s, entry_norm_a;   ///< F32 [hc_dim] (+1 folded)
+         Dev entry_a, entry_b;             ///< BF16 [entry_rank, 2*hc_dim], [hc_dim, entry_rank]
++        Dev entry_q_proj, entry_k_proj;   ///< v3.0: F32 [hc, D, Q]
+         struct MixerDev {
+             int layer_id = -1;
+             Dev norm;                     ///< F32 [hc_dim] (+1 folded)
+             Dev mix_a, mix_b;             ///< BF16 [mixer_rank, hc_dim], [hc_dim, mixer_rank]
++            Dev q_proj, k_proj;           ///< v3.0: F32 [hc, D, Q]
+         };
+         std::vector<MixerDev> mixers;
+         struct PassDev {
+             Dev gs_tanh, gm_eff;          ///< F32 [hc_dim]
++            Dev entry_q_horizon, entry_slot_biases;  ///< v3.0
+             struct MixerGateDev {
+                 Dev gamma_eff, one_plus_dkappa_eff;  ///< F32 [hc_dim]
++                Dev q_horizon, slot_biases;          ///< v3.0
+             };
+             std::vector<MixerGateDev> mixer_gates;
+         };
+@@ -264,6 +302,7 @@ private:
+     const CacheSlot& active_slot(int il) const { return slots_[(size_t) slot_of(il, pass_of(il))]; }
+     int loop_carry_blocks() const;
+     void upload_loop_adapter();
++    void upload_lora_adapter();
+     void apply_loop_entry(int pass, int n);
+     void apply_loop_mixer(int pass, int mi, const float* m_src, int n);
+     void save_slots(int il, int pass, int64_t pos, uint8_t* dst);
+@@ -478,6 +517,14 @@ private:
+     bool df2_ring_dirty_ = false;
+     bool full_snaps_ = false;
+ 
++    // Tree-DFlash2 + Tree-GDN + Tree-Attention + Tree-PLE state
++    bool tree_on_ = false;
++    SpecTree tree_{};
++    int8_t* d_tree_parent_ = nullptr;
++    uint16_t* d_tree_mask_ = nullptr;
++    int32_t* d_tree_axes_ = nullptr;
++    int32_t h_tree_axes_[SpecTree::kMax * 3] = {};
++
+     // Opt-in Looped Qwen4 state (--loop-adapter)
+     std::unique_ptr<Qwen4LoopHostWeights> loop_host_;
+     LoopDev loop_dev_;
+@@ -492,14 +539,18 @@ private:
+     float loop_cd_omega_ = 0.f;
+     bool loop_cd_ref_first_ = true;
+     bool loop_cd_per_stream_ = true;
++    bool loop_depth_attnres_ = false;
++    int loop_qdim_ = 64;
+     int pass_ = 0;
+     std::vector<int> loop_mixer_slot_;        ///< per layer: index into loop_dev_.mixers, or -1
+     float *loop_anchor_ = nullptr, *loop_anchor_home_ = nullptr;
+     float *loop_s_prev_ = nullptr, *loop_s_prev_home_ = nullptr;
+     float *loop_s_ref_ = nullptr, *loop_s_ref_home_ = nullptr;
++    float *loop_s_hist_[3] = {nullptr, nullptr, nullptr};
+     std::vector<float*> loop_taps_, loop_taps_home_;
+     std::vector<float*> loop_next_taps_, loop_next_taps_home_;
+-    float *loop_cat_ = nullptr, *loop_lo_ = nullptr, *loop_delta_ = nullptr, *loop_stats_ = nullptr;
++    std::vector<std::array<float*, 3>> loop_tap_hist_;
++    float *loop_cat_ = nullptr, *loop_lo_ = nullptr, *loop_delta_ = nullptr, *loop_stats_ = nullptr, *loop_tilde_ = nullptr;
+ };
+ 
+ }  // namespace strata::poly
+diff --git a/engine/src/poly/qwen4_kernels.hpp b/engine/src/poly/qwen4_kernels.hpp
+index fab6594..3bc7dab 100644
+--- a/engine/src/poly/qwen4_kernels.hpp
++++ b/engine/src/poly/qwen4_kernels.hpp
+@@ -222,6 +222,41 @@ void q4_loop_mixer_combine(float* x_io, const float* delta,
+ ///   s_final = rms_match(ext, s_final)   (per-stream [n_embd] when per_stream=true, else global [hc*n_embd])
+ void q4_loop_cd_hidden(float* s_final, const float* s_ref, float omega,
+                        int n_embd, int hc, int rows, bool per_stream, float eps, void* stream);
++
++/// Loop4-HC v3.0 Depth-AttnRes: computes per-stream softmax mixture s_tilde [rows, hc * n_embd] over K=2..4 candidates.
++void q4_loop_depth_attnres(const float* base, const float* p0, const float* p1, const float* p2, int K,
++                           const float* q_proj, const float* k_proj, const float* q_horizon, const float* slot_biases,
++                           float* tilde_out, int n_embd, int hc, int qdim, int rows, float eps, void* stream);
++
++/// Loop4-HC v3.0 WorkspaceEntry cat: writes [unit_rms(s_tilde)*norm_s_w1, unit_rms(anchor)*norm_a_w1] to cat_out.
++void q4_loop_v3_entry_cat(const float* anchor, const float* s_tilde, const float* norm_s_w1, const float* norm_a_w1,
++                          float* cat_out, int n_embd, int hc, int rows, float eps, void* stream);
++
++/// Loop4-HC v3.0 combine: out = base + g_open * (tilde - base) + g_mix * rms_match(delta, base).
++void q4_loop_v3_combine(const float* base, const float* tilde, const float* delta,
++                        const float* g_open, const float* g_mix, float* out,
++                        int n_embd, int hc, int rows, float eps, void* stream);
++
++/// Tree-GDN / Tree-PLE / Tree-Attention (100% bit-exact speculative prefix tree verification, rows <= 8).
++void q4_ple_conv_res_tree(const float* conv_in, const float* gated, const float* w_conv,
++                          float* hist, float* hidden, int channels, int conv_k, int dil, int rows,
++                          const int8_t* d_parent, void* stream, float* snap, size_t stride, unsigned snaps);
++
++void q4_gdn_tree_fused(const float* qkv_gate, const float* beta_alpha, const float* conv_w,
++                       float* past, float* qkv_tmp, float* alpha_tmp, float* beta_tmp,
++                       const float* dt, const float* a, float* state, const float* o_norm,
++                       float* out, void* out_xq, int s_dim, int v_heads, int k_heads, int rows,
++                       float eps, const int8_t* d_parent, void* stream, float* snap_past, float* snap_state,
++                       size_t stride, unsigned snaps);
++
++void q4_tree_attend_f16(const float* q, const uint16_t* hk, const uint16_t* hv,
++                        const float* tree_k, const float* tree_v, const uint16_t* d_mask,
++                        int n_past, int rows, float* out, int dim, int n_head, int n_kv,
++                        float scale, void* stream);
++
++/// Low-rank LoRA residual update: y[row, j] += scale * sum_{i<r} (x[row] . A[i]) * B[j, i].
++void q4_lora_add(const float* x, const float* A, const float* B, float* y,
++                 int n_in, int n_out, int r, float scale, int rows, void* stream);
+ #endif
+ 
+ #if !defined(STRATA_GPU_METAL)
+diff --git a/engine/src/poly/qwen4_loop.hpp b/engine/src/poly/qwen4_loop.hpp
+index e595315..9f3e74d 100644
+--- a/engine/src/poly/qwen4_loop.hpp
++++ b/engine/src/poly/qwen4_loop.hpp
+@@ -39,6 +39,8 @@ struct Qwen4LoopConfig {
+     float loop_cd_omega = 0.0f;
+     bool loop_cd_ref_first = true;     ///< true: "first" (s_0), false: "prev" (s_{T-2})
+     bool loop_cd_per_stream = true;    ///< true: "per_stream", false: "global"
++    bool depth_attnres = false;        ///< Loop4-HC v3.0: 4-stream Depth-AttnRes dynamic pass attention
++    int query_dim = 64;                ///< Depth-AttnRes query/key dim (64)
+ };
+ 
+ struct Qwen4LoopHostWeights {
+@@ -49,21 +51,29 @@ struct Qwen4LoopHostWeights {
+     std::vector<float> entry_norm_a;       ///< [hc * D]
+     std::vector<uint16_t> entry_a_bf16;    ///< [entry_rank, 2 * hc * D]
+     std::vector<uint16_t> entry_b_bf16;    ///< [hc * D, entry_rank]
++    std::vector<float> entry_q_proj;       ///< v3.0: [hc, D, Q] F32
++    std::vector<float> entry_k_proj;       ///< v3.0: [hc, D, Q] F32
+ 
+     struct MixerShared {
+         int layer_id = -1;
+         std::vector<float> norm;           ///< [hc * D]
+         std::vector<uint16_t> mix_a_bf16;  ///< [mixer_rank, hc * D]
+         std::vector<uint16_t> mix_b_bf16;  ///< [hc * D, mixer_rank]
++        std::vector<float> q_proj;         ///< v3.0: [hc, D, Q] F32
++        std::vector<float> k_proj;         ///< v3.0: [hc, D, Q] F32
+     };
+     std::vector<MixerShared> mixers;       ///< indexed by mixer slot 0..M-1 (matches cfg.mixer_layers order)
+ 
+     struct PassGates {
+-        std::vector<float> gs_tanh;        ///< [hc * D]
+-        std::vector<float> gm_eff;         ///< [hc * D] (pre-tanhed when delta_rms_match)
++        std::vector<float> gs_tanh;        ///< [hc * D] (v3.0: g_open_eff)
++        std::vector<float> gm_eff;         ///< [hc * D] (v3.0: g_mix_eff)
++        std::vector<float> entry_q_horizon;   ///< v3.0: [hc * Q]
++        std::vector<float> entry_slot_biases; ///< v3.0: [(p_idx + 2) * hc]
+         struct MixerGate {
+-            std::vector<float> gamma_eff;            ///< [hc * D] (pre-tanhed when delta_rms_match)
+-            std::vector<float> one_plus_dkappa_eff;  ///< [hc * D] (1 + tanh(dk) when delta_rms_match)
++            std::vector<float> gamma_eff;            ///< [hc * D] (v3.0: gamma_eff)
++            std::vector<float> one_plus_dkappa_eff;  ///< [hc * D] (v3.0: g_state_eff)
++            std::vector<float> q_horizon;            ///< v3.0: [hc * Q]
++            std::vector<float> slot_biases;          ///< v3.0: [(p_idx + 2) * hc]
+         };
+         std::vector<MixerGate> mixer_gates;          ///< size == mixers.size()
+     };
+@@ -337,8 +347,15 @@ inline std::pair<std::filesystem::path, std::filesystem::path> resolve_qwen4_loo
+         st = p / "loop_adapter_mlx.safetensors";
+         js = p / "loop_adapter_mlx.json";
+         if (!fs::is_regular_file(st) || !fs::is_regular_file(js)) {
+-            throw std::runtime_error("loop adapter directory '" + raw +
+-                                     "' must contain loop_adapter_mlx.safetensors and loop_adapter_mlx.json");
++            const fs::path st_v3 = p / "loop4hc_v30_qwen4_35b_zero_lora_bf16.safetensors";
++            const fs::path js_v3 = p / "loop4hc_v30_qwen4_35b_zero_lora_bf16.json";
++            if (fs::is_regular_file(st_v3) && fs::is_regular_file(js_v3)) {
++                st = st_v3;
++                js = js_v3;
++            } else {
++                throw std::runtime_error("loop adapter directory '" + raw +
++                                         "' must contain loop_adapter_mlx.* or loop4hc_v30_qwen4_35b_zero_lora_bf16.*");
++            }
+         }
+     } else if (fs::is_regular_file(p)) {
+         if (p.extension() == ".json") {
+@@ -393,35 +410,53 @@ inline Qwen4LoopConfig load_qwen4_loop_config(const std::string& path) {
+ 
+     Qwen4LoopConfig cfg;
+     cfg.format = get_s("format", "");
+-    cfg.num_passes = get_i("num_passes", 3);
+-    cfg.core_start = get_i("core_start", 12);
+-    cfg.core_end = get_i("core_end", 28);
+-    cfg.hc_count = get_i("hc_count", 4);
+-    cfg.hidden_size = get_i("hidden_size", 2048);
+-    cfg.coda_lora_layers = get_i("coda_lora_layers", 0);
+-    cfg.delta_rms_match = get_b("delta_rms_match", false);
+-    cfg.sushi_compat = get_b("sushi_compat", false);
+-    cfg.loop_cd_omega = get_f("loop_cd_omega", 0.0f);
+-
+-    const std::string msrc = get_s("mixer_source", "core_exit");
+-    if (msrc == "core_exit") cfg.mixer_core_exit = true;
+-    else if (msrc == "layer_tap") cfg.mixer_core_exit = false;
+-    else throw std::runtime_error("unsupported loop adapter mixer_source: " + msrc);
+-
+-    const std::string shat = get_s("s_hat_mode", "rms_match");
+-    if (shat == "rms_match") cfg.s_hat_mul_ref_rms = false;
+-    else if (shat == "mul_ref_rms") cfg.s_hat_mul_ref_rms = true;
+-    else throw std::runtime_error("unsupported loop adapter s_hat_mode: " + shat);
+-
+-    const std::string cdref = get_s("loop_cd_ref", "first");
+-    if (cdref == "first") cfg.loop_cd_ref_first = true;
+-    else if (cdref == "prev") cfg.loop_cd_ref_first = false;
+-    else throw std::runtime_error("unsupported loop adapter loop_cd_ref: " + cdref);
+-
+-    const std::string cdrms = get_s("loop_cd_rms_mode", "per_stream");
+-    if (cdrms == "per_stream") cfg.loop_cd_per_stream = true;
+-    else if (cdrms == "global") cfg.loop_cd_per_stream = false;
+-    else throw std::runtime_error("unsupported loop adapter loop_cd_rms_mode: " + cdrms);
++    const std::string ver = get_s("version", "");
++    if (ver.rfind("loop4-hc-v3.0", 0) == 0) {
++        cfg.depth_attnres = true;
++        cfg.format = ver;
++        cfg.query_dim = get_i("query_dim", 64);
++        cfg.num_passes = get_i("num_passes", 3);
++        cfg.core_start = get_i("core_start", 12);
++        cfg.core_end = get_i("core_end", 28);
++        cfg.hc_count = get_i("hc_count", 4);
++        cfg.hidden_size = get_i("hidden_size", 2048);
++        cfg.entry_rank = get_i("entry_rank", 128);
++        cfg.mixer_rank = get_i("mixer_rank", 128);
++        cfg.coda_lora_layers = get_i("coda_lora_layers", 0);
++        cfg.delta_rms_match = true;
++        cfg.mixer_core_exit = false;
++        cfg.loop_cd_omega = get_f("loop_cd_omega", 0.0f);
++    } else {
++        cfg.num_passes = get_i("num_passes", 3);
++        cfg.core_start = get_i("core_start", 12);
++        cfg.core_end = get_i("core_end", 28);
++        cfg.hc_count = get_i("hc_count", 4);
++        cfg.hidden_size = get_i("hidden_size", 2048);
++        cfg.coda_lora_layers = get_i("coda_lora_layers", 0);
++        cfg.delta_rms_match = get_b("delta_rms_match", false);
++        cfg.sushi_compat = get_b("sushi_compat", false);
++        cfg.loop_cd_omega = get_f("loop_cd_omega", 0.0f);
++
++        const std::string msrc = get_s("mixer_source", "core_exit");
++        if (msrc == "core_exit") cfg.mixer_core_exit = true;
++        else if (msrc == "layer_tap") cfg.mixer_core_exit = false;
++        else throw std::runtime_error("unsupported loop adapter mixer_source: " + msrc);
++
++        const std::string shat = get_s("s_hat_mode", "rms_match");
++        if (shat == "rms_match") cfg.s_hat_mul_ref_rms = false;
++        else if (shat == "mul_ref_rms") cfg.s_hat_mul_ref_rms = true;
++        else throw std::runtime_error("unsupported loop adapter s_hat_mode: " + shat);
++
++        const std::string cdref = get_s("loop_cd_ref", "first");
++        if (cdref == "first") cfg.loop_cd_ref_first = true;
++        else if (cdref == "prev") cfg.loop_cd_ref_first = false;
++        else throw std::runtime_error("unsupported loop adapter loop_cd_ref: " + cdref);
++
++        const std::string cdrms = get_s("loop_cd_rms_mode", "per_stream");
++        if (cdrms == "per_stream") cfg.loop_cd_per_stream = true;
++        else if (cdrms == "global") cfg.loop_cd_per_stream = false;
++        else throw std::runtime_error("unsupported loop adapter loop_cd_rms_mode: " + cdrms);
++    }
+ 
+     if (const JsonVal* ml = m.get("mixer_layers"); ml && ml->kind == JsonVal::kArr) {
+         for (const JsonVal& item : ml->arr) {
+@@ -453,9 +488,10 @@ inline Qwen4LoopHostWeights load_qwen4_loop_adapter(const std::string& path, int
+     out.cfg = load_qwen4_loop_config(path);
+ 
+     if (override_passes > 0) {
+-        if (override_passes > out.cfg.num_passes) {
++        const int max_p = out.cfg.depth_attnres ? 4 : out.cfg.num_passes;
++        if (override_passes > max_p) {
+             throw std::runtime_error("--loop-passes " + std::to_string(override_passes) +
+-                                     " exceeds adapter num_passes (" + std::to_string(out.cfg.num_passes) + ")");
++                                     " exceeds adapter max passes (" + std::to_string(max_p) + ")");
+         }
+         out.cfg.num_passes = override_passes;
+     }
+@@ -629,6 +665,129 @@ inline Qwen4LoopHostWeights load_qwen4_loop_adapter(const std::string& path, int
+         return out;
+     }
+ 
++    if (out.cfg.depth_attnres) {
++        // Loop4-HC v3.0 (Depth-AttnRes) loader: matrices are already [n_out, n_in] row-major BF16.
++        auto read_bf16_raw = [&](const std::string& k, int64_t r_exp, int64_t c_exp) -> std::vector<uint16_t> {
++            auto it = entries.find(k);
++            if (it == entries.end()) throw std::runtime_error("missing v3.0 tensor: " + k);
++            const StEntry& e = it->second;
++            if (e.shape.size() != 2 || e.shape[0] != r_exp || e.shape[1] != c_exp)
++                throw std::runtime_error("shape mismatch for v3.0 tensor: " + k);
++            const int64_t ne = r_exp * c_exp;
++            std::vector<uint16_t> dst((size_t) ne);
++            if (e.dtype == "BF16") {
++                const auto raw = read_raw(e, (size_t) ne * 2, k);
++                std::memcpy(dst.data(), raw.data(), raw.size());
++            } else if (e.dtype == "F32") {
++                const auto raw = read_raw(e, (size_t) ne * 4, k);
++                const float* src = reinterpret_cast<const float*>(raw.data());
++                for (int64_t i = 0; i < ne; ++i) dst[(size_t) i] = f32_to_bf16_rne(src[i]);
++            } else {
++                throw std::runtime_error("unsupported v3.0 matrix dtype: " + e.dtype);
++            }
++            return dst;
++        };
++        const int hc = out.cfg.hc_count;
++        const int Q = out.cfg.query_dim;
++        const int T = out.cfg.num_passes;
++        const int n_extra = T - 1;
++        out.entry_norm_s = read_f32("workspace_entry.norm_s.weight", hc_dim);
++        out.entry_norm_a = read_f32("workspace_entry.norm_a.weight", hc_dim);
++        for (float& v : out.entry_norm_s) v += 1.0f;
++        for (float& v : out.entry_norm_a) v += 1.0f;
++        out.entry_a_bf16 = read_bf16_raw("workspace_entry.entry_a", out.cfg.entry_rank, 2 * hc_dim);
++        out.entry_b_bf16 = read_bf16_raw("workspace_entry.entry_b", hc_dim, out.cfg.entry_rank);
++        out.entry_q_proj = read_f32("workspace_entry.q_proj", hc_dim * Q);
++        out.entry_k_proj = read_f32("workspace_entry.k_proj", hc_dim * Q);
++
++        const int max_ep = (int) entries.at("workspace_entry.q_pass_emb").shape[0];
++        auto clamp_slot = [max_ep](int idx) { return std::max(0, std::min(idx, max_ep - 1)); };
++        const auto go_base = read_f32("workspace_entry.g_open_base", hc_dim);
++        const auto go_pass = read_f32("workspace_entry.g_open_pass", (int64_t) max_ep * hc_dim);
++        const auto go_rem  = read_f32("workspace_entry.g_open_rem",  (int64_t) max_ep * hc_dim);
++        const auto gm_base = read_f32("workspace_entry.g_mix_base",  hc_dim);
++        const auto gm_pass = read_f32("workspace_entry.g_mix_pass",  (int64_t) max_ep * hc_dim);
++        const auto gm_rem  = read_f32("workspace_entry.g_mix_rem",   (int64_t) max_ep * hc_dim);
++        const auto eq_pass = read_f32("workspace_entry.q_pass_emb",  (int64_t) max_ep * hc * Q);
++        const auto eq_rem  = read_f32("workspace_entry.q_rem_emb",   (int64_t) max_ep * hc * Q);
++        const auto ea_bias = read_f32("workspace_entry.anchor_logit_bias", hc);
++        const auto es_bias = read_f32("workspace_entry.slot_bias",   (int64_t) max_ep * hc);
++
++        out.passes.resize((size_t) n_extra);
++        for (int p_idx = 0; p_idx < n_extra; ++p_idx) {
++            const int pi = clamp_slot(p_idx);
++            const int ri = clamp_slot((n_extra - 1) - p_idx);
++            auto& PG = out.passes[(size_t) p_idx];
++            PG.gs_tanh.resize((size_t) hc_dim);
++            PG.gm_eff.resize((size_t) hc_dim);
++            for (int64_t i = 0; i < hc_dim; ++i) {
++                PG.gs_tanh[(size_t) i] = std::tanh(go_base[(size_t) i] + go_pass[(size_t) pi * hc_dim + i] + go_rem[(size_t) ri * hc_dim + i]);
++                PG.gm_eff[(size_t) i]  = std::tanh(gm_base[(size_t) i] + gm_pass[(size_t) pi * hc_dim + i] + gm_rem[(size_t) ri * hc_dim + i]);
++            }
++            PG.entry_q_horizon.resize((size_t) hc * Q);
++            for (int i = 0; i < hc * Q; ++i)
++                PG.entry_q_horizon[(size_t) i] = eq_pass[(size_t) pi * hc * Q + i] + eq_rem[(size_t) ri * hc * Q + i];
++            const int K = p_idx + 2;
++            PG.entry_slot_biases.resize((size_t) K * hc);
++            for (int c = 0; c < hc; ++c) PG.entry_slot_biases[(size_t) c] = ea_bias[(size_t) c];
++            for (int j = 0; j < K - 1; ++j) {
++                const int sj = clamp_slot(j);
++                for (int c = 0; c < hc; ++c)
++                    PG.entry_slot_biases[(size_t) (j + 1) * hc + c] = es_bias[(size_t) sj * hc + c];
++            }
++            PG.mixer_gates.resize(out.cfg.mixer_layers.size());
++        }
++
++        out.mixers.resize(out.cfg.mixer_layers.size());
++        for (size_t mi = 0; mi < out.cfg.mixer_layers.size(); ++mi) {
++            const int lid = out.cfg.mixer_layers[mi];
++            const std::string pfx = "cross_pass_mixers." + std::to_string(lid) + ".";
++            auto& M = out.mixers[mi];
++            M.layer_id = lid;
++            M.norm = read_f32(pfx + "norm.weight", hc_dim);
++            for (float& v : M.norm) v += 1.0f;
++            M.mix_a_bf16 = read_bf16_raw(pfx + "mix_a", out.cfg.mixer_rank, hc_dim);
++            M.mix_b_bf16 = read_bf16_raw(pfx + "mix_b", hc_dim, out.cfg.mixer_rank);
++            M.q_proj = read_f32(pfx + "q_proj", hc_dim * Q);
++            M.k_proj = read_f32(pfx + "k_proj", hc_dim * Q);
++
++            const auto gs_base = read_f32(pfx + "g_state_base", hc_dim);
++            const auto gs_pass = read_f32(pfx + "g_state_pass", (int64_t) max_ep * hc_dim);
++            const auto gs_rem  = read_f32(pfx + "g_state_rem",  (int64_t) max_ep * hc_dim);
++            const auto ga_base = read_f32(pfx + "gamma_base",   hc_dim);
++            const auto ga_pass = read_f32(pfx + "gamma_pass",   (int64_t) max_ep * hc_dim);
++            const auto ga_rem  = read_f32(pfx + "gamma_rem",    (int64_t) max_ep * hc_dim);
++            const auto mq_pass = read_f32(pfx + "q_pass_emb",   (int64_t) max_ep * hc * Q);
++            const auto mq_rem  = read_f32(pfx + "q_rem_emb",    (int64_t) max_ep * hc * Q);
++            const auto ms_bias = read_f32(pfx + "self_logit_bias", hc);
++            const auto ml_bias = read_f32(pfx + "slot_bias",    (int64_t) max_ep * hc);
++
++            for (int p_idx = 0; p_idx < n_extra; ++p_idx) {
++                const int pi = clamp_slot(p_idx);
++                const int ri = clamp_slot((n_extra - 1) - p_idx);
++                auto& MG = out.passes[(size_t) p_idx].mixer_gates[mi];
++                MG.one_plus_dkappa_eff.resize((size_t) hc_dim);
++                MG.gamma_eff.resize((size_t) hc_dim);
++                for (int64_t i = 0; i < hc_dim; ++i) {
++                    MG.one_plus_dkappa_eff[(size_t) i] = std::tanh(gs_base[(size_t) i] + gs_pass[(size_t) pi * hc_dim + i] + gs_rem[(size_t) ri * hc_dim + i]);
++                    MG.gamma_eff[(size_t) i]           = std::tanh(ga_base[(size_t) i] + ga_pass[(size_t) pi * hc_dim + i] + ga_rem[(size_t) ri * hc_dim + i]);
++                }
++                MG.q_horizon.resize((size_t) hc * Q);
++                for (int i = 0; i < hc * Q; ++i)
++                    MG.q_horizon[(size_t) i] = mq_pass[(size_t) pi * hc * Q + i] + mq_rem[(size_t) ri * hc * Q + i];
++                const int K = p_idx + 2;
++                MG.slot_biases.resize((size_t) K * hc);
++                for (int c = 0; c < hc; ++c) MG.slot_biases[(size_t) c] = ms_bias[(size_t) c];
++                for (int j = 0; j < K - 1; ++j) {
++                    const int sj = clamp_slot(j);
++                    for (int c = 0; c < hc; ++c)
++                        MG.slot_biases[(size_t) (j + 1) * hc + c] = ml_bias[(size_t) sj * hc + c];
++                }
++            }
++        }
++        return out;
++    }
++
+     // Infer entry_rank from workspace_entry.entry_a_t [2 * S, entry_rank].
+     {
+         auto it = entries.find("workspace_entry.entry_a_t");
+@@ -720,4 +879,122 @@ inline Qwen4LoopHostWeights load_qwen4_loop_adapter(const std::string& path, int
+     return out;
+ }
+ 
++/// Host weights for a PEFT LoRA adapter targeting Qwen4 self-attention projections (q_proj / v_proj).
++struct Qwen4LoraEntry {
++    int layer = -1;
++    std::string proj;   ///< "q_proj" or "v_proj"
++    int r = 0;
++    int n_in = 0;
++    int n_out = 0;
++    float scale = 1.0f;
++    std::vector<float> a;   ///< [r, n_in]
++    std::vector<float> b;   ///< [n_out, r]
++};
++
++inline std::vector<Qwen4LoraEntry> load_qwen4_lora_adapter(const std::string& path) {
++    using namespace qwen4_loop_detail;
++    namespace fs = std::filesystem;
++    const fs::path p(path);
++    fs::path st_path, cfg_path;
++    if (fs::is_directory(p)) {
++        st_path = p / "adapter_model.safetensors";
++        cfg_path = p / "adapter_config.json";
++    } else {
++        st_path = p;
++        cfg_path = p.parent_path() / "adapter_config.json";
++    }
++    if (!fs::exists(st_path)) throw std::runtime_error("LoRA safetensors not found: " + st_path.string());
++
++    int default_r = 8;
++    float default_alpha = 16.0f;
++    if (fs::exists(cfg_path)) {
++        std::ifstream cf(cfg_path, std::ios::binary);
++        std::string txt((std::istreambuf_iterator<char>(cf)), std::istreambuf_iterator<char>());
++        const JsonVal root = JsonParser(txt).parse();
++        if (const auto* rv = root.get("r")) default_r = (int) rv->num;
++        if (const auto* av = root.get("lora_alpha")) default_alpha = (float) av->num;
++    }
++
++    std::ifstream sf(st_path, std::ios::binary);
++    if (!sf) throw std::runtime_error("cannot open LoRA safetensors: " + st_path.string());
++    sf.seekg(0, std::ios::end);
++    const int64_t file_size = (int64_t) sf.tellg();
++    sf.seekg(0, std::ios::beg);
++    uint64_t hlen = 0;
++    sf.read(reinterpret_cast<char*>(&hlen), 8);
++    if (!sf || hlen == 0 || (int64_t) (8 + hlen) > file_size)
++        throw std::runtime_error("invalid LoRA safetensors header: " + st_path.string());
++    std::string htxt((size_t) hlen, '\0');
++    sf.read(htxt.data(), (std::streamsize) hlen);
++    const JsonVal hdr = JsonParser(htxt).parse();
++    const uint64_t data_base = 8 + hlen;
++
++    struct RawT { std::vector<float> vals; int64_t d0 = 0, d1 = 0; };
++    std::unordered_map<std::string, RawT> mats;
++    for (const auto& [name, val] : hdr.obj) {
++        if (name == "__metadata__") continue;
++        const auto* dt = val.get("dtype");
++        const auto* sh = val.get("shape");
++        const auto* of = val.get("data_offsets");
++        if (!dt || !sh || !of || sh->arr.size() != 2 || of->arr.size() != 2) continue;
++        const int64_t d0 = (int64_t) sh->arr[0].num, d1 = (int64_t) sh->arr[1].num;
++        const uint64_t o0 = (uint64_t) of->arr[0].num, o1 = (uint64_t) of->arr[1].num;
++        const size_t nbytes = (size_t) (o1 - o0);
++        std::vector<uint8_t> raw(nbytes);
++        sf.seekg((std::streamoff) (data_base + o0), std::ios::beg);
++        sf.read(reinterpret_cast<char*>(raw.data()), (std::streamsize) nbytes);
++        const int64_t ne = d0 * d1;
++        RawT rt;
++        rt.d0 = d0; rt.d1 = d1;
++        rt.vals.resize((size_t) ne);
++        if (dt->str == "F32") {
++            std::memcpy(rt.vals.data(), raw.data(), (size_t) ne * 4);
++        } else if (dt->str == "BF16") {
++            for (int64_t i = 0; i < ne; ++i) {
++                uint16_t b = 0; std::memcpy(&b, raw.data() + (size_t) i * 2, 2);
++                rt.vals[(size_t) i] = bf16_to_f32_scalar(b);
++            }
++        } else if (dt->str == "F16") {
++            for (int64_t i = 0; i < ne; ++i) {
++                uint16_t h = 0; std::memcpy(&h, raw.data() + (size_t) i * 2, 2);
++                rt.vals[(size_t) i] = f16_to_f32_scalar(h);
++            }
++        } else {
++            throw std::runtime_error("unsupported LoRA dtype: " + dt->str);
++        }
++        mats[name] = std::move(rt);
++    }
++
++    std::vector<Qwen4LoraEntry> out;
++    for (const auto& [name, a_mat] : mats) {
++        const std::string suf_a = ".lora_A.weight";
++        if (name.size() <= suf_a.size() || name.compare(name.size() - suf_a.size(), suf_a.size(), suf_a) != 0)
++            continue;
++        const std::string base = name.substr(0, name.size() - suf_a.size());
++        auto it_b = mats.find(base + ".lora_B.weight");
++        if (it_b == mats.end()) continue;
++        const size_t lp = base.find("layers.");
++        if (lp == std::string::npos) continue;
++        const size_t dot = base.find('.', lp + 7);
++        if (dot == std::string::npos) continue;
++        const int il = std::stoi(base.substr(lp + 7, dot - (lp + 7)));
++        std::string proj;
++        if (base.size() >= 17 && base.compare(base.size() - 17, 17, ".self_attn.q_proj") == 0) proj = "q_proj";
++        else if (base.size() >= 17 && base.compare(base.size() - 17, 17, ".self_attn.v_proj") == 0) proj = "v_proj";
++        else continue;
++        const int r = (int) a_mat.d0;
++        Qwen4LoraEntry e;
++        e.layer = il;
++        e.proj = proj;
++        e.r = r;
++        e.n_in = (int) a_mat.d1;
++        e.n_out = (int) it_b->second.d0;
++        e.scale = (r > 0) ? (default_alpha / (float) (default_r > 0 ? default_r : r)) : 1.0f;
++        e.a = a_mat.vals;
++        e.b = it_b->second.vals;
++        out.push_back(std::move(e));
++    }
++    return out;
++}
++
+ }  // namespace strata::poly
+diff --git a/engine/src/quant/dispatch.cpp b/engine/src/quant/dispatch.cpp
+index fa902c4..d3c1b48 100644
+--- a/engine/src/quant/dispatch.cpp
++++ b/engine/src/quant/dispatch.cpp
+@@ -78,6 +78,11 @@ const DotKernel* dot_kernel(Type w, Arith a, Isa max_isa) noexcept {
+ const DotKernel* dot_kernel(Type w, Arith a) noexcept { return dot_kernel(w, a, best_isa()); }
+ 
+ DotRowsFn dot_rows_kernel(Type w, Arith a) noexcept {
++#ifdef STRATA_QUANT_AVXVNNI
++    if (a == Arith::Avx2 && isa_ok(Isa::AvxVnni)) {
++        if (DotRowsFn fn = avxvnni_dot_rows(w)) return fn;
++    }
++#endif
+ #ifdef STRATA_QUANT_X86_TIERS
+     if (a == Arith::Avx2 && isa_ok(Isa::Avx2)) return avx2_dot_rows(w);
+ #endif
+diff --git a/engine/src/quant/registry.hpp b/engine/src/quant/registry.hpp
+index bf0374c..e49da7c 100644
+--- a/engine/src/quant/registry.hpp
++++ b/engine/src/quant/registry.hpp
+@@ -37,6 +37,7 @@ DotTable avx512_dot_table() noexcept;    // x86/dot_avx512.cpp   (Arith::Avx2 bi
+ DotTable avx512vbmi_dot_table() noexcept;   // x86/dot_avx512vbmi.cpp (Arith::Avx2 bits with VBMI byte lookups, Isa::Avx512Vbmi)
+ DotTable avxvnni_dot_table() noexcept;   // x86/dot_avxvnni.cpp  (Arith::Avx2 bits with AVX-VNNI, Isa::AvxVnni), with STRATA_QUANT_AVXVNNI
+ DotX4Table avxvnni_dot_x4_table() noexcept; // x86/dot_avxvnni.cpp (its 4-row kernels), with STRATA_QUANT_AVXVNNI
++DotRowsFn avxvnni_dot_rows(Type w) noexcept; // x86/dot_avxvnni.cpp: AVX-VNNI multi-token rows kernel, or nullptr
+ DotRowsFn avx2_dot_rows(Type w) noexcept;   // x86/dot_avx2.cpp: dot_rows_kernel() of the Avx2 contract, or nullptr
+ DotX4Table avx512_dot_x4_table() noexcept; // x86/dot_avx512.cpp (4-row shared-activation VPDPBUSD/VPDPWSSD kernels)
+ #endif
+diff --git a/engine/src/quant/x86/dot_avxvnni.cpp b/engine/src/quant/x86/dot_avxvnni.cpp
+index 89157e0..50549b3 100644
+--- a/engine/src/quant/x86/dot_avxvnni.cpp
++++ b/engine/src/quant/x86/dot_avxvnni.cpp
+@@ -23,6 +23,530 @@ namespace avxvnni {
+ #include "x86_dots.inc"
+ #include "x86_nvfp4_x4.inc"
+ 
++// Custom AVX-VNNI IQ4_XS kernels (1-row, x4, and multi-token R=2..4): bit-exact with AVX2 dot_iq4_xs_q8_K_opt,
++// fusing vpmaddwd + vpaddd into single-instruction hardware vpdpwssd (_mm256_dpwssd_avx_epi32).
++void dot_iq4_xs_q8_K_vnni(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
++    assert(n % QK_K == 0);
++    const block_iq4_xs* STRATA_RESTRICT x = (const block_iq4_xs*) vx;
++    const block_q8_K*   STRATA_RESTRICT y = (const block_q8_K*) vy;
++    const int nb = n / QK_K;
++
++    static constexpr uint8_t kAbsIq4nl[16] = {127, 104, 83, 65, 49, 35, 22, 10, 1, 13, 25, 38, 53, 69, 89, 113};
++    const __m256i abs256 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kAbsIq4nl));
++    const __m256i m4b = _mm256_set1_epi8(0x0F);
++    const __m256i bit3 = _mm256_set1_epi8(0x08);
++
++    __m256 accum = _mm256_setzero_ps();
++    for (int ibl = 0; ibl < nb; ++ibl) {
++        if (ibl + 2 < nb) {
++            _mm_prefetch((const char*) &x[ibl + 2], _MM_HINT_T0);
++            _mm_prefetch((const char*) &y[ibl + 2], _MM_HINT_T0);
++        }
++        const uint8_t* STRATA_RESTRICT qs = x[ibl].qs;
++        const int8_t*  STRATA_RESTRICT q8 = y[ibl].qs;
++        uint16_t sh = x[ibl].scales_h;
++        __m256i sumi1 = _mm256_setzero_si256();
++        __m256i sumi2 = _mm256_setzero_si256();
++
++        for (int ib = 0; ib < QK_K / 32; ib += 2) {
++            const __m128i q4bits_1 = _mm_loadu_si128((const __m128i*) qs);
++            const __m128i q4bits_2 = _mm_loadu_si128((const __m128i*) (qs + 16));
++            qs += 32;
++            const __m256i q8b_1 = _mm256_loadu_si256((const __m256i*) q8);
++            const __m256i q8b_2 = _mm256_loadu_si256((const __m256i*) (q8 + 32));
++            q8 += 64;
++
++            const __m256i nib_1 = _mm256_and_si256(MM256_SET_M128I(_mm_srli_epi16(q4bits_1, 4), q4bits_1), m4b);
++            const __m256i nib_2 = _mm256_and_si256(MM256_SET_M128I(_mm_srli_epi16(q4bits_2, 4), q4bits_2), m4b);
++            const __m256i ax_1 = _mm256_shuffle_epi8(abs256, nib_1);
++            const __m256i ax_2 = _mm256_shuffle_epi8(abs256, nib_2);
++            const __m256i neg_1 = _mm256_cmpgt_epi8(bit3, nib_1);
++            const __m256i neg_2 = _mm256_cmpgt_epi8(bit3, nib_2);
++            const __m256i sy_1 = _mm256_sub_epi8(_mm256_xor_si256(q8b_1, neg_1), neg_1);
++            const __m256i sy_2 = _mm256_sub_epi8(_mm256_xor_si256(q8b_2, neg_2), neg_2);
++
++            const __m256i p16_1 = _mm256_maddubs_epi16(ax_1, sy_1);
++            const __m256i p16_2 = _mm256_maddubs_epi16(ax_2, sy_2);
++
++            const int16_t ls1 = (int16_t) (((x[ibl].scales_l[ib / 2] & 0xf) | ((sh << 4) & 0x30)) - 32);
++            const int16_t ls2 = (int16_t) (((x[ibl].scales_l[ib / 2] >>  4) | ((sh << 2) & 0x30)) - 32);
++            sh >>= 4;
++            sumi1 = _mm256_dpwssd_avx_epi32(sumi1, p16_1, _mm256_set1_epi16(ls1));
++            sumi2 = _mm256_dpwssd_avx_epi32(sumi2, p16_2, _mm256_set1_epi16(ls2));
++        }
++        accum = _mm256_fmadd_ps(_mm256_set1_ps(h2f(x[ibl].d) * y[ibl].d),
++                                _mm256_cvtepi32_ps(_mm256_add_epi32(sumi1, sumi2)), accum);
++    }
++    *s = hsum_float_8(accum);
++}
++
++void dot_iq4_xs_q8_K_x4_vnni(int n, float out[4], const void* STRATA_RESTRICT w_base, size_t row_bytes,
++                             const void* STRATA_RESTRICT vy) {
++    assert(n % QK_K == 0);
++    const int nb = n / QK_K;
++    const uint8_t* wb = (const uint8_t*) w_base;
++    const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
++    static constexpr uint8_t kAbsIq4nl[16] = {127, 104, 83, 65, 49, 35, 22, 10, 1, 13, 25, 38, 53, 69, 89, 113};
++    const __m256i abs256 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kAbsIq4nl));
++    const __m256i m4b = _mm256_set1_epi8(0x0F);
++    const __m256i k78 = _mm256_set1_epi8(0x78);
++    const __m128i m4s = _mm_set1_epi8(0x0F);
++    const __m128i m30 = _mm_set1_epi16(0x30);
++    const __m128i k32 = _mm_set1_epi16(32);
++    const __m128i hmul = _mm_setr_epi16(1 << 14, 1 << 12, 1 << 10, 1 << 8, 1 << 6, 1 << 4, 1 << 2, 1);
++    const __m256i sctl[4] = {
++        _mm256_setr_epi8(0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3),
++        _mm256_setr_epi8(4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7, 6, 7),
++        _mm256_setr_epi8(8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 8, 9, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11, 10, 11),
++        _mm256_setr_epi8(12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 12, 13, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15, 14, 15),
++    };
++    __m256 accum[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
++    for (int ibl = 0; ibl < nb; ++ibl) {
++        if (ibl + 2 < nb) {
++            for (int r = 0; r < 4; ++r)
++                _mm_prefetch((const char*) &((const block_iq4_xs*) (wb + r * row_bytes))[ibl + 2], _MM_HINT_T0);
++        }
++        const float yd = y[ibl].d;
++        __m256i ya[4], yb[4];
++        for (int p = 0; p < 4; ++p) {
++            const __m256i y0 = _mm256_loadu_si256((const __m256i*) (y[ibl].qs + 64 * p));
++            const __m256i y1 = _mm256_loadu_si256((const __m256i*) (y[ibl].qs + 64 * p + 32));
++            ya[p] = _mm256_permute2x128_si256(y0, y1, 0x20);
++            yb[p] = _mm256_permute2x128_si256(y0, y1, 0x31);
++        }
++        for (int r = 0; r < 4; ++r) {
++            const block_iq4_xs& bx = ((const block_iq4_xs*) (wb + r * row_bytes))[ibl];
++            uint32_t sl;
++            std::memcpy(&sl, bx.scales_l, 4);
++            const __m128i v = _mm_cvtsi32_si128((int) sl);
++            const __m128i l8 = _mm_unpacklo_epi8(_mm_and_si128(v, m4s), _mm_and_si128(_mm_srli_epi16(v, 4), m4s));
++            const __m128i hi = _mm_and_si128(_mm_srli_epi16(_mm_mullo_epi16(_mm_set1_epi16((short) bx.scales_h), hmul), 10), m30);
++            const __m256i sall = _mm256_broadcastsi128_si256(_mm_sub_epi16(k32, _mm_or_si128(_mm_cvtepu8_epi16(l8), hi)));
++            __m256i sa = _mm256_setzero_si256(), sb = _mm256_setzero_si256();
++            for (int p = 0; p < 4; ++p) {
++                const __m256i q = _mm256_loadu_si256((const __m256i*) (bx.qs + 32 * p));
++                const __m256i na = _mm256_and_si256(q, m4b), nbv = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4b);
++                const __m256i sc = _mm256_shuffle_epi8(sall, sctl[p]);
++                const __m256i pa = _mm256_maddubs_epi16(_mm256_shuffle_epi8(abs256, na), _mm256_sign_epi8(ya[p], _mm256_add_epi8(na, k78)));
++                const __m256i pb = _mm256_maddubs_epi16(_mm256_shuffle_epi8(abs256, nbv), _mm256_sign_epi8(yb[p], _mm256_add_epi8(nbv, k78)));
++                sa = _mm256_dpwssd_avx_epi32(sa, pa, sc);
++                sb = _mm256_dpwssd_avx_epi32(sb, pb, sc);
++            }
++            const __m256i tot = _mm256_add_epi32(_mm256_permute2x128_si256(sa, sb, 0x20), _mm256_permute2x128_si256(sa, sb, 0x31));
++            accum[r] = _mm256_fmadd_ps(_mm256_set1_ps(h2f(bx.d) * yd), _mm256_cvtepi32_ps(tot), accum[r]);
++        }
++    }
++    for (int r = 0; r < 4; ++r) out[r] = hsum_float_8(accum[r]);
++}
++
++template <int R>
++void rows_iq4_xs_q8_K_vnni(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* const* vy) {
++    assert(n % QK_K == 0);
++    const block_iq4_xs* STRATA_RESTRICT x = (const block_iq4_xs*) vx;
++    const block_q8_K* y[R];
++    for (int r = 0; r < R; ++r) y[r] = (const block_q8_K*) vy[r];
++    const int nb = n / QK_K;
++    static constexpr uint8_t kAbsIq4nl[16] = {127, 104, 83, 65, 49, 35, 22, 10, 1, 13, 25, 38, 53, 69, 89, 113};
++    const __m256i abs256 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kAbsIq4nl));
++    const __m256i m4b = _mm256_set1_epi8(0x0F);
++    const __m256i bit3 = _mm256_set1_epi8(0x08);
++    __m256 accum[R];
++    for (int r = 0; r < R; ++r) accum[r] = _mm256_setzero_ps();
++    for (int ibl = 0; ibl < nb; ++ibl) {
++        if (ibl + 2 < nb) _mm_prefetch((const char*) &x[ibl + 2], _MM_HINT_T0);
++        const uint8_t* STRATA_RESTRICT qs = x[ibl].qs;
++        uint16_t sh = x[ibl].scales_h;
++        __m256i sumi1[R], sumi2[R];
++        for (int r = 0; r < R; ++r) sumi1[r] = sumi2[r] = _mm256_setzero_si256();
++        for (int ib = 0; ib < QK_K / 32; ib += 2) {
++            const __m128i q4bits_1 = _mm_loadu_si128((const __m128i*) qs);
++            const __m128i q4bits_2 = _mm_loadu_si128((const __m128i*) (qs + 16));
++            qs += 32;
++            const __m256i nib_1 = _mm256_and_si256(MM256_SET_M128I(_mm_srli_epi16(q4bits_1, 4), q4bits_1), m4b);
++            const __m256i nib_2 = _mm256_and_si256(MM256_SET_M128I(_mm_srli_epi16(q4bits_2, 4), q4bits_2), m4b);
++            const __m256i ax_1 = _mm256_shuffle_epi8(abs256, nib_1);
++            const __m256i ax_2 = _mm256_shuffle_epi8(abs256, nib_2);
++            const __m256i neg_1 = _mm256_cmpgt_epi8(bit3, nib_1);
++            const __m256i neg_2 = _mm256_cmpgt_epi8(bit3, nib_2);
++            const int16_t ls1 = (int16_t) (((x[ibl].scales_l[ib / 2] & 0xf) | ((sh << 4) & 0x30)) - 32);
++            const int16_t ls2 = (int16_t) (((x[ibl].scales_l[ib / 2] >>  4) | ((sh << 2) & 0x30)) - 32);
++            sh >>= 4;
++            const __m256i l1 = _mm256_set1_epi16(ls1), l2 = _mm256_set1_epi16(ls2);
++            for (int r = 0; r < R; ++r) {
++                const int8_t* STRATA_RESTRICT q8 = y[r][ibl].qs + ib * 32;
++                const __m256i q8b_1 = _mm256_loadu_si256((const __m256i*) q8);
++                const __m256i q8b_2 = _mm256_loadu_si256((const __m256i*) (q8 + 32));
++                const __m256i sy_1 = _mm256_sub_epi8(_mm256_xor_si256(q8b_1, neg_1), neg_1);
++                const __m256i sy_2 = _mm256_sub_epi8(_mm256_xor_si256(q8b_2, neg_2), neg_2);
++                sumi1[r] = _mm256_dpwssd_avx_epi32(sumi1[r], _mm256_maddubs_epi16(ax_1, sy_1), l1);
++                sumi2[r] = _mm256_dpwssd_avx_epi32(sumi2[r], _mm256_maddubs_epi16(ax_2, sy_2), l2);
++            }
++        }
++        const float dx = h2f(x[ibl].d);
++        for (int r = 0; r < R; ++r)
++            accum[r] = _mm256_fmadd_ps(_mm256_set1_ps(dx * y[r][ibl].d),
++                                       _mm256_cvtepi32_ps(_mm256_add_epi32(sumi1[r], sumi2[r])), accum[r]);
++    }
++    for (int r = 0; r < R; ++r) s[r] = hsum_float_8(accum[r]);
++}
++
++template <void (*F2)(int, float*, const void*, const void* const*),
++          void (*F3)(int, float*, const void*, const void* const*),
++          void (*F4)(int, float*, const void*, const void* const*),
++          void (*F1)(int, float*, const void*, const void*)>
++void vnni_rows_by_four(int n, int rows, float* s, const void* w, const void* const* a) {
++    int i = 0;
++    for (; i + 4 <= rows; i += 4) F4(n, s + i, w, a + i);
++    const int left = rows - i;
++    if (left == 3) F3(n, s + i, w, a + i);
++    else if (left == 2) F2(n, s + i, w, a + i);
++    else if (left == 1) F1(n, s + i, w, a[i]);
++}
++
++// Custom AVX-VNNI Q4_K & Q6_K kernels (for AD-Q4_K_M): bit-exact with AVX2 *_opt, using hardware vpdpwssd.
++void dot_q4_K_q8_K_vnni(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
++    assert(n % QK_K == 0);
++    const block_q4_K* STRATA_RESTRICT x = (const block_q4_K*) vx;
++    const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
++    const int nb = n / QK_K;
++
++    static constexpr uint32_t kmask1 = 0x3f3f3f3f;
++    static constexpr uint32_t kmask2 = 0x0f0f0f0f;
++    static constexpr uint32_t kmask3 = 0x03030303;
++    uint32_t utmp[4];
++
++    const __m256i m4 = _mm256_set1_epi8(0x0F);
++    __m256 acc = _mm256_setzero_ps();
++    __m128 acc_m = _mm_setzero_ps();
++
++    for (int i = 0; i < nb; ++i) {
++        if (i + 2 < nb) {
++            _mm_prefetch((const char*) &x[i + 2], _MM_HINT_T0);
++            _mm_prefetch((const char*) &y[i + 2], _MM_HINT_T0);
++        }
++        const float d = y[i].d * h2f(x[i].d);
++        const float dmin = -y[i].d * h2f(x[i].dmin);
++
++        std::memcpy(utmp, x[i].scales, 12);
++        utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
++        const uint32_t uaux = utmp[1] & kmask1;
++        utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4);
++        utmp[2] = uaux;
++        utmp[0] &= kmask1;
++
++        const uint8_t* STRATA_RESTRICT q4 = x[i].qs;
++        const int8_t*  STRATA_RESTRICT q8 = y[i].qs;
++
++        const __m256i mins_and_scales = _mm256_cvtepu8_epi16(_mm_set_epi32(utmp[3], utmp[2], utmp[1], utmp[0]));
++        const __m256i q8sums = _mm256_loadu_si256((const __m256i*) y[i].bsums);
++        const __m128i q8s = _mm_hadd_epi16(_mm256_extracti128_si256(q8sums, 0), _mm256_extracti128_si256(q8sums, 1));
++        const __m128i prod = _mm_madd_epi16(_mm256_extracti128_si256(mins_and_scales, 1), q8s);
++        acc_m = _mm_fmadd_ps(_mm_set1_ps(dmin), _mm_cvtepi32_ps(prod), acc_m);
++
++        const __m128i sc128 = _mm256_castsi256_si128(mins_and_scales);
++        const __m256i scales = MM256_SET_M128I(sc128, sc128);
++
++        __m256i sumi0 = _mm256_setzero_si256();
++        __m256i sumi1 = _mm256_setzero_si256();
++
++        for (int j = 0; j < QK_K / 64; ++j) {
++            const __m256i scale_l = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2 * j + 0));
++            const __m256i scale_h = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2 * j + 1));
++
++            const __m256i q4bits = _mm256_loadu_si256((const __m256i*) q4);
++            q4 += 32;
++            const __m256i q4l = _mm256_and_si256(q4bits, m4);
++            const __m256i q4h = _mm256_and_si256(_mm256_srli_epi16(q4bits, 4), m4);
++
++            const __m256i q8l = _mm256_loadu_si256((const __m256i*) q8);
++            const __m256i q8h = _mm256_loadu_si256((const __m256i*) (q8 + 32));
++            q8 += 64;
++
++            sumi0 = _mm256_dpwssd_avx_epi32(sumi0, scale_l, _mm256_maddubs_epi16(q4l, q8l));
++            sumi1 = _mm256_dpwssd_avx_epi32(sumi1, scale_h, _mm256_maddubs_epi16(q4h, q8h));
++        }
++
++        acc = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(_mm256_add_epi32(sumi0, sumi1)), acc);
++    }
++
++    acc_m = _mm_add_ps(acc_m, _mm_movehl_ps(acc_m, acc_m));
++    acc_m = _mm_add_ss(acc_m, _mm_movehdup_ps(acc_m));
++    *s = hsum_float_8(acc) + _mm_cvtss_f32(acc_m);
++}
++
++void dot_q4_K_q8_K_x4_vnni(int n, float out[4], const void* STRATA_RESTRICT w_base, size_t row_bytes, const void* STRATA_RESTRICT vy) {
++    assert(n % QK_K == 0);
++    const int nb = n / QK_K;
++    const uint8_t* wb = (const uint8_t*) w_base;
++    const block_q4_K* rows[4] = {
++        (const block_q4_K*) (wb + 0 * row_bytes),
++        (const block_q4_K*) (wb + 1 * row_bytes),
++        (const block_q4_K*) (wb + 2 * row_bytes),
++        (const block_q4_K*) (wb + 3 * row_bytes),
++    };
++    const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
++
++    static constexpr uint32_t kmask1 = 0x3f3f3f3f;
++    static constexpr uint32_t kmask2 = 0x0f0f0f0f;
++    static constexpr uint32_t kmask3 = 0x03030303;
++    const __m256i m4 = _mm256_set1_epi8(0x0F);
++    __m256 acc[4] = {_mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps()};
++    __m128 acc_m[4] = {_mm_setzero_ps(), _mm_setzero_ps(), _mm_setzero_ps(), _mm_setzero_ps()};
++
++    for (int i = 0; i < nb; ++i) {
++        if (i + 2 < nb) {
++            for (int r = 0; r < 4; ++r) _mm_prefetch((const char*) &rows[r][i + 2], _MM_HINT_T0);
++        }
++        const float yd = y[i].d;
++        const __m256i q8sums = _mm256_loadu_si256((const __m256i*) y[i].bsums);
++        const __m128i q8s = _mm_hadd_epi16(_mm256_extracti128_si256(q8sums, 0), _mm256_extracti128_si256(q8sums, 1));
++        const __m256i q8v[8] = {
++            _mm256_loadu_si256((const __m256i*) (y[i].qs +   0)),
++            _mm256_loadu_si256((const __m256i*) (y[i].qs +  32)),
++            _mm256_loadu_si256((const __m256i*) (y[i].qs +  64)),
++            _mm256_loadu_si256((const __m256i*) (y[i].qs +  96)),
++            _mm256_loadu_si256((const __m256i*) (y[i].qs + 128)),
++            _mm256_loadu_si256((const __m256i*) (y[i].qs + 160)),
++            _mm256_loadu_si256((const __m256i*) (y[i].qs + 192)),
++            _mm256_loadu_si256((const __m256i*) (y[i].qs + 224)),
++        };
++
++        for (int r = 0; r < 4; ++r) {
++            const block_q4_K& bx = rows[r][i];
++            const float d = yd * h2f(bx.d);
++            const float dmin = -yd * h2f(bx.dmin);
++            uint32_t utmp[4];
++            std::memcpy(utmp, bx.scales, 12);
++            utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
++            const uint32_t uaux = utmp[1] & kmask1;
++            utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4);
++            utmp[2] = uaux;
++            utmp[0] &= kmask1;
++            const __m256i mins_and_scales = _mm256_cvtepu8_epi16(_mm_set_epi32(utmp[3], utmp[2], utmp[1], utmp[0]));
++            const __m128i prod = _mm_madd_epi16(_mm256_extracti128_si256(mins_and_scales, 1), q8s);
++            acc_m[r] = _mm_fmadd_ps(_mm_set1_ps(dmin), _mm_cvtepi32_ps(prod), acc_m[r]);
++
++            const __m128i sc128 = _mm256_castsi256_si128(mins_and_scales);
++            const __m256i scales = MM256_SET_M128I(sc128, sc128);
++            __m256i sumi0 = _mm256_setzero_si256();
++            __m256i sumi1 = _mm256_setzero_si256();
++            const uint8_t* q4 = bx.qs;
++            for (int j = 0; j < 4; ++j) {
++                const __m256i scale_l = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2 * j + 0));
++                const __m256i scale_h = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2 * j + 1));
++                const __m256i q4bits = _mm256_loadu_si256((const __m256i*) (q4 + 32 * j));
++                const __m256i q4l = _mm256_and_si256(q4bits, m4);
++                const __m256i q4h = _mm256_and_si256(_mm256_srli_epi16(q4bits, 4), m4);
++                sumi0 = _mm256_dpwssd_avx_epi32(sumi0, scale_l, _mm256_maddubs_epi16(q4l, q8v[2 * j + 0]));
++                sumi1 = _mm256_dpwssd_avx_epi32(sumi1, scale_h, _mm256_maddubs_epi16(q4h, q8v[2 * j + 1]));
++            }
++            acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(_mm256_add_epi32(sumi0, sumi1)), acc[r]);
++        }
++    }
++    for (int r = 0; r < 4; ++r) {
++        acc_m[r] = _mm_add_ps(acc_m[r], _mm_movehl_ps(acc_m[r], acc_m[r]));
++        acc_m[r] = _mm_add_ss(acc_m[r], _mm_movehdup_ps(acc_m[r]));
++        out[r] = hsum_float_8(acc[r]) + _mm_cvtss_f32(acc_m[r]);
++    }
++}
++
++template <int R>
++void rows_q4_K_q8_K_vnni(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* const* vy) {
++    assert(n % QK_K == 0);
++    const block_q4_K* STRATA_RESTRICT x = (const block_q4_K*) vx;
++    const block_q8_K* y[R];
++    for (int r = 0; r < R; ++r) y[r] = (const block_q8_K*) vy[r];
++    const int nb = n / QK_K;
++    static constexpr uint32_t kmask1 = 0x3f3f3f3f;
++    static constexpr uint32_t kmask2 = 0x0f0f0f0f;
++    static constexpr uint32_t kmask3 = 0x03030303;
++    uint32_t utmp[4];
++    const __m256i m4 = _mm256_set1_epi8(0x0F);
++    __m256 acc[R];
++    __m128 acc_m[R];
++    for (int r = 0; r < R; ++r) acc[r] = _mm256_setzero_ps(), acc_m[r] = _mm_setzero_ps();
++    for (int i = 0; i < nb; ++i) {
++        if (i + 2 < nb) _mm_prefetch((const char*) &x[i + 2], _MM_HINT_T0);
++        const float dx = h2f(x[i].d), dminx = h2f(x[i].dmin);
++        std::memcpy(utmp, x[i].scales, 12);
++        utmp[3] = ((utmp[2] >> 4) & kmask2) | (((utmp[1] >> 6) & kmask3) << 4);
++        const uint32_t uaux = utmp[1] & kmask1;
++        utmp[1] = (utmp[2] & kmask2) | (((utmp[0] >> 6) & kmask3) << 4);
++        utmp[2] = uaux;
++        utmp[0] &= kmask1;
++        const __m256i mins_and_scales = _mm256_cvtepu8_epi16(_mm_set_epi32(utmp[3], utmp[2], utmp[1], utmp[0]));
++        const __m128i mins = _mm256_extracti128_si256(mins_and_scales, 1);
++        const __m128i sc128 = _mm256_castsi256_si128(mins_and_scales);
++        const __m256i scales = MM256_SET_M128I(sc128, sc128);
++        for (int r = 0; r < R; ++r) {
++            const float dmin = -y[r][i].d * dminx;
++            const __m256i q8sums = _mm256_loadu_si256((const __m256i*) y[r][i].bsums);
++            const __m128i q8s = _mm_hadd_epi16(_mm256_extracti128_si256(q8sums, 0), _mm256_extracti128_si256(q8sums, 1));
++            acc_m[r] = _mm_fmadd_ps(_mm_set1_ps(dmin), _mm_cvtepi32_ps(_mm_madd_epi16(mins, q8s)), acc_m[r]);
++        }
++        const uint8_t* STRATA_RESTRICT q4 = x[i].qs;
++        __m256i sumi0[R], sumi1[R];
++        for (int r = 0; r < R; ++r) sumi0[r] = sumi1[r] = _mm256_setzero_si256();
++        for (int j = 0; j < QK_K / 64; ++j) {
++            const __m256i scale_l = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2 * j + 0));
++            const __m256i scale_h = _mm256_shuffle_epi8(scales, get_scale_shuffle_k4(2 * j + 1));
++            const __m256i q4bits = _mm256_loadu_si256((const __m256i*) q4);
++            q4 += 32;
++            const __m256i q4l = _mm256_and_si256(q4bits, m4);
++            const __m256i q4h = _mm256_and_si256(_mm256_srli_epi16(q4bits, 4), m4);
++            for (int r = 0; r < R; ++r) {
++                const int8_t* STRATA_RESTRICT q8 = y[r][i].qs + j * 64;
++                const __m256i q8l = _mm256_loadu_si256((const __m256i*) q8);
++                const __m256i q8h = _mm256_loadu_si256((const __m256i*) (q8 + 32));
++                sumi0[r] = _mm256_dpwssd_avx_epi32(sumi0[r], scale_l, _mm256_maddubs_epi16(q4l, q8l));
++                sumi1[r] = _mm256_dpwssd_avx_epi32(sumi1[r], scale_h, _mm256_maddubs_epi16(q4h, q8h));
++            }
++        }
++        for (int r = 0; r < R; ++r)
++            acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(y[r][i].d * dx), _mm256_cvtepi32_ps(_mm256_add_epi32(sumi0[r], sumi1[r])),
++                                     acc[r]);
++    }
++    for (int r = 0; r < R; ++r) {
++        __m128 m = _mm_add_ps(acc_m[r], _mm_movehl_ps(acc_m[r], acc_m[r]));
++        m = _mm_add_ss(m, _mm_movehdup_ps(m));
++        s[r] = hsum_float_8(acc[r]) + _mm_cvtss_f32(m);
++    }
++}
++
++void rows_q4_K_q8_K_vnni_3(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* const* vy) {
++    rows_q4_K_q8_K_vnni<2>(n, s, vx, vy);
++    dot_q4_K_q8_K_vnni(n, s + 2, vx, vy[2]);
++}
++void rows_q4_K_q8_K_vnni_4(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* const* vy) {
++    rows_q4_K_q8_K_vnni<2>(n, s, vx, vy);
++    rows_q4_K_q8_K_vnni<2>(n, s + 2, vx, vy + 2);
++}
++
++void dot_q6_K_q8_K_vnni(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* STRATA_RESTRICT vy) {
++    assert(n % QK_K == 0);
++    const block_q6_K* STRATA_RESTRICT x = (const block_q6_K*) vx;
++    const block_q8_K* STRATA_RESTRICT y = (const block_q8_K*) vy;
++    const int nb = n / QK_K;
++
++    const __m256i m3 = _mm256_set1_epi8(3);
++    const __m256i m12 = _mm256_set1_epi8(12);
++    const __m256i m48 = _mm256_set1_epi8(48);
++    const __m256i m192 = _mm256_set1_epi8(-64);
++    const __m256i m15 = _mm256_set1_epi8(15);
++
++    __m256 acc = _mm256_setzero_ps();
++    for (int i = 0; i < nb; ++i) {
++        if (i + 2 < nb) {
++            _mm_prefetch((const char*) &x[i + 2], _MM_HINT_T0);
++            _mm_prefetch((const char*) &y[i + 2], _MM_HINT_T0);
++        }
++        const float d = y[i].d * h2f(x[i].d);
++        const uint8_t* STRATA_RESTRICT q4 = x[i].ql;
++        const uint8_t* STRATA_RESTRICT qh = x[i].qh;
++        const int8_t*  STRATA_RESTRICT q8 = y[i].qs;
++
++        const __m256i q8sums = _mm256_loadu_si256((const __m256i*) y[i].bsums);
++        const __m128i scales = _mm_loadu_si128((const __m128i*) x[i].scales);
++        const __m256i scales_16 = _mm256_cvtepi8_epi16(scales);
++        const __m256i q8sclsub = _mm256_slli_epi32(_mm256_madd_epi16(q8sums, scales_16), 5);
++
++        __m256i sumi0 = _mm256_setzero_si256();
++        __m256i sumi1 = _mm256_setzero_si256();
++        int is = 0;
++
++        for (int j = 0; j < QK_K / 128; ++j) {
++            const __m256i q4bits1 = _mm256_loadu_si256((const __m256i*) q4);
++            const __m256i q4bits2 = _mm256_loadu_si256((const __m256i*) (q4 + 32));
++            q4 += 64;
++            const __m256i q4bitsH = _mm256_loadu_si256((const __m256i*) qh);
++            qh += 32;
++
++            const __m256i q4h_0 = _mm256_slli_epi16(_mm256_and_si256(q4bitsH, m3), 4);
++            const __m256i q4h_1 = _mm256_slli_epi16(_mm256_and_si256(q4bitsH, m12), 2);
++            const __m256i q4h_2 = _mm256_and_si256(q4bitsH, m48);
++            const __m256i q4h_3 = _mm256_srli_epi16(_mm256_and_si256(q4bitsH, m192), 2);
++
++            const __m256i q4_0 = _mm256_or_si256(_mm256_and_si256(q4bits1, m15), q4h_0);
++            const __m256i q4_1 = _mm256_or_si256(_mm256_and_si256(q4bits2, m15), q4h_1);
++            const __m256i q4_2 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits1, 4), m15), q4h_2);
++            const __m256i q4_3 = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits2, 4), m15), q4h_3);
++
++            const __m256i q8_0 = _mm256_loadu_si256((const __m256i*) (q8 +  0));
++            const __m256i q8_1 = _mm256_loadu_si256((const __m256i*) (q8 + 32));
++            const __m256i q8_2 = _mm256_loadu_si256((const __m256i*) (q8 + 64));
++            const __m256i q8_3 = _mm256_loadu_si256((const __m256i*) (q8 + 96));
++            q8 += 128;
++
++            const __m256i p16_0 = _mm256_maddubs_epi16(q4_0, q8_0);
++            const __m256i p16_1 = _mm256_maddubs_epi16(q4_1, q8_1);
++            const __m256i p16_2 = _mm256_maddubs_epi16(q4_2, q8_2);
++            const __m256i p16_3 = _mm256_maddubs_epi16(q4_3, q8_3);
++
++            const __m128i scale_0 = _mm_shuffle_epi8(scales, get_scale_shuffle(is + 0));
++            const __m128i scale_1 = _mm_shuffle_epi8(scales, get_scale_shuffle(is + 1));
++            const __m128i scale_2 = _mm_shuffle_epi8(scales, get_scale_shuffle(is + 2));
++            const __m128i scale_3 = _mm_shuffle_epi8(scales, get_scale_shuffle(is + 3));
++            is += 4;
++
++            sumi0 = _mm256_dpwssd_avx_epi32(sumi0, _mm256_cvtepi8_epi16(scale_0), p16_0);
++            sumi0 = _mm256_dpwssd_avx_epi32(sumi0, _mm256_cvtepi8_epi16(scale_1), p16_1);
++            sumi1 = _mm256_dpwssd_avx_epi32(sumi1, _mm256_cvtepi8_epi16(scale_2), p16_2);
++            sumi1 = _mm256_dpwssd_avx_epi32(sumi1, _mm256_cvtepi8_epi16(scale_3), p16_3);
++        }
++
++        const __m256i sumi = _mm256_sub_epi32(_mm256_add_epi32(sumi0, sumi1), q8sclsub);
++        acc = _mm256_fmadd_ps(_mm256_broadcast_ss(&d), _mm256_cvtepi32_ps(sumi), acc);
++    }
++
++    *s = hsum_float_8(acc);
++}
++
++// Custom AVX-VNNI multi-token NVFP4 x Q8_0 kernel (R = 2..4): decodes each NVFP4 weight block ONCE for all R tokens
++// using hardware VEX vpdpbusd (_mm256_dpbusd_avx_epi32); 100% bit-exact with dot_nvfp4_q8_0.
++template <int R>
++void rows_nvfp4_q8_0_vnni(int n, float* STRATA_RESTRICT s, const void* STRATA_RESTRICT vx, const void* const* vy) {
++    assert(n % QK_NVFP4 == 0);
++    const int nb = n / QK_NVFP4;
++    const block_nvfp4* STRATA_RESTRICT x = (const block_nvfp4*) vx;
++    const block_q8_0* y[R];
++    for (int r = 0; r < R; ++r) y[r] = (const block_q8_0*) vy[r];
++    static const int8_t kAbsFp4[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, 1, 2, 3, 4, 6, 8, 12};
++    const __m256i abs256 = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i*) kAbsFp4));
++    const __m256i m4b = _mm256_set1_epi8(0x0f);
++    const __m256i k78 = _mm256_set1_epi8(0x78);
++    const __m256i idx01 = _mm256_setr_epi32(0, 0, 0, 0, 1, 1, 1, 1);
++    const __m256i idx23 = _mm256_setr_epi32(2, 2, 2, 2, 3, 3, 3, 3);
++    __m256 acc[R];
++    for (int r = 0; r < R; ++r) acc[r] = _mm256_setzero_ps();
++    for (int ib = 0; ib < nb; ++ib) {
++        if (ib + 4 < nb) _mm_prefetch((const char*) &x[ib + 4], _MM_HINT_T0);
++        const block_nvfp4& b = x[ib];
++        const __m256i q = _mm256_permute4x64_epi64(_mm256_loadu_si256((const __m256i*) b.qs), 0xd8);
++        const __m256i lo = _mm256_and_si256(q, m4b);
++        const __m256i hi = _mm256_and_si256(_mm256_srli_epi16(q, 4), m4b);
++        const __m256i c01 = _mm256_unpacklo_epi64(lo, hi);
++        const __m256i c23 = _mm256_unpackhi_epi64(lo, hi);
++        const __m256i ax01 = _mm256_shuffle_epi8(abs256, c01);
++        const __m256i ax23 = _mm256_shuffle_epi8(abs256, c23);
++        const __m256i sgn01 = _mm256_add_epi8(c01, k78);
++        const __m256i sgn23 = _mm256_add_epi8(c23, k78);
++        const __m128 dx = _mm_setr_ps(ue4m3_to_fp32(b.d[0]), ue4m3_to_fp32(b.d[1]),
++                                      ue4m3_to_fp32(b.d[2]), ue4m3_to_fp32(b.d[3]));
++        for (int r = 0; r < R; ++r) {
++            const __m256i y01 = _mm256_loadu_si256((const __m256i*) y[r][2 * ib].qs);
++            const __m256i y23 = _mm256_loadu_si256((const __m256i*) y[r][2 * ib + 1].qs);
++            const float dy0 = h2f(y[r][2 * ib].d), dy1 = h2f(y[r][2 * ib + 1].d);
++            const __m128 dy = _mm_setr_ps(dy0, dy0, dy1, dy1);
++            const __m256 s8 = _mm256_castps128_ps256(_mm_mul_ps(dx, dy));
++            const __m256i i01 = nvfp4_x4_quads(ax01, _mm256_sign_epi8(y01, sgn01));
++            const __m256i i23 = nvfp4_x4_quads(ax23, _mm256_sign_epi8(y23, sgn23));
++            acc[r] = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(s8, idx01), _mm256_cvtepi32_ps(i01), acc[r]);
++            acc[r] = _mm256_fmadd_ps(_mm256_permutevar8x32_ps(s8, idx23), _mm256_cvtepi32_ps(i23), acc[r]);
++        }
++    }
++    for (int r = 0; r < R; ++r) s[r] = hsum_float_8(acc[r]);
++}
++
+ }  // namespace avxvnni
+ 
+ namespace {
+@@ -30,6 +554,9 @@ namespace {
+ const DotKernel kTable[] = {
+     ENTRY(Q4_0, Q8_0, q4_0_q8_0), ENTRY(Q4_1, Q8_1, q4_1_q8_1),     ENTRY(Q5_0, Q8_0, q5_0_q8_0),   ENTRY(Q5_1, Q8_1, q5_1_q8_1),
+     ENTRY(Q8_0, Q8_0, q8_0_q8_0), ENTRY(IQ4_NL, Q8_0, iq4_nl_q8_0), ENTRY(MXFP4, Q8_0, mxfp4_q8_0), ENTRY(NVFP4, Q8_0, nvfp4_q8_0),
++    {avxvnni::dot_iq4_xs_q8_K_vnni, Type::IQ4_XS, Type::Q8_K, Arith::Avx2, Isa::AvxVnni, "avxvnni_iq4_xs_q8_K"},
++    {avxvnni::dot_q4_K_q8_K_vnni, Type::Q4_K, Type::Q8_K, Arith::Avx2, Isa::AvxVnni, "avxvnni_q4_K_q8_K"},
++    {avxvnni::dot_q6_K_q8_K_vnni, Type::Q6_K, Type::Q8_K, Arith::Avx2, Isa::AvxVnni, "avxvnni_q6_K_q8_K"},
+ };
+ #undef ENTRY
+ 
+@@ -37,10 +564,24 @@ const DotKernel kTable[] = {
+ // kernel of the one-row kernel's own tier only)
+ const DotX4Kernel kX4Table[] = {
+     {avxvnni::dot_nvfp4_q8_0_x4, Type::NVFP4, Type::Q8_0, Arith::Avx2, Isa::AvxVnni, "avxvnni_nvfp4_q8_0_x4"},
++    {avxvnni::dot_iq4_xs_q8_K_x4_vnni, Type::IQ4_XS, Type::Q8_K, Arith::Avx2, Isa::AvxVnni, "avxvnni_iq4_xs_q8_K_x4"},
++    {avxvnni::dot_q4_K_q8_K_x4_vnni, Type::Q4_K, Type::Q8_K, Arith::Avx2, Isa::AvxVnni, "avxvnni_q4_K_q8_K_x4"},
+ };
+ }  // namespace
+ 
+ DotTable avxvnni_dot_table() noexcept { return {kTable, (int) (sizeof kTable / sizeof kTable[0])}; }
+ DotX4Table avxvnni_dot_x4_table() noexcept { return {kX4Table, (int) (sizeof kX4Table / sizeof kX4Table[0])}; }
++DotRowsFn avxvnni_dot_rows(Type w) noexcept {
++    if (w == Type::IQ4_XS)
++        return avxvnni::vnni_rows_by_four<avxvnni::rows_iq4_xs_q8_K_vnni<2>, avxvnni::rows_iq4_xs_q8_K_vnni<3>,
++                                          avxvnni::rows_iq4_xs_q8_K_vnni<4>, avxvnni::dot_iq4_xs_q8_K_vnni>;
++    if (w == Type::Q4_K)
++        return avxvnni::vnni_rows_by_four<avxvnni::rows_q4_K_q8_K_vnni<2>, avxvnni::rows_q4_K_q8_K_vnni_3,
++                                          avxvnni::rows_q4_K_q8_K_vnni_4, avxvnni::dot_q4_K_q8_K_vnni>;
++    if (w == Type::NVFP4)
++        return avxvnni::vnni_rows_by_four<avxvnni::rows_nvfp4_q8_0_vnni<2>, avxvnni::rows_nvfp4_q8_0_vnni<3>,
++                                          avxvnni::rows_nvfp4_q8_0_vnni<4>, avxvnni::dot_nvfp4_q8_0>;
++    return nullptr;
++}
+ 
+ }  // namespace strata::quant

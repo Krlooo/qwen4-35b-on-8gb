@@ -1,0 +1,5 @@
+* text=auto eol=lf
+# Applied with `git apply` and read byte-for-byte: never convert line endings
+*.patch -text
+*.prof binary
+tokenizer/** -text
