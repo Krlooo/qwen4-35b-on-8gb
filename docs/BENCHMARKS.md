@@ -31,11 +31,13 @@ The best single runs during development were 41.18 (`max-speed`), 23.54 (`fast`)
 medians are 23 to 35% lower **for every profile, including the unmodified `max-speed` engine**, so the cause is the
 machine, not the recipe. The engine's own counters point at the CPU: CPU expert time per token is about 55 ms today
 against 31 to 39 ms in the development runs. The laptop was on AC power with the Windows plan at 100% CPU; the
-GPU reported a 50 W power cap (75 W max) and 80 to 83 C during a request. The likely culprit is the laptop's own
-performance / thermal mode, and we are checking it. If your laptop has a vendor "Performance" mode, use it.
+GPU reported a 50 W power cap (75 W max) and 80 to 83 C during a request. The cause is load: the development runs were on an idle laptop, while these medians were taken with
+the laptop doing other work in parallel (26.4 GB of RAM in use before the model loaded, other processes competing
+for the CPU, and the GPU already warm). Experts that miss VRAM run on the CPU and stream from RAM and SSD, so this
+recipe is very sensitive to both. **Close other apps, browsers and IDEs included, before running it.**
 
 What we ruled out:
-- **Power plan**: same vendor performance mode as during development, AC power, Windows plan at 100% CPU.
+- **Power plan** (not the cause): same vendor performance mode as during development, AC power, Windows plan at 100% CPU.
 - **cuBLAS version**: `recipe.py` ships cuBLAS 13.0.2 from NVIDIA's wheel; development used the CUDA Toolkit's
   13.0.0. An alternating A/B on `max-speed` gave 31.08 / 26.44 (wheel) vs 29.99 / 28.89 (toolkit) tok/s: no
   consistent difference. Speed did fall from run to run, which points at heat.

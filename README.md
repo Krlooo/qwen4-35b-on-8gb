@@ -81,9 +81,10 @@ Pick one with `--profile` on both `setup` and `run`.
 | **`easy`** | UD-IQ4_XS | stock llama.cpp | 400K | | 21.2 | no | official binaries only |
 
 Decode tok/s on the reference machine. **Median** = `python recipe.py bench` (3 runs x 128 tokens, about 16 GiB of
-RAM free) on 2026-12-09. **Best run** = best single run during development. The gap between the two also shows up
-on the unmodified `max-speed` engine, so it comes from the machine's state (power or thermal mode), not from the
-recipe. We are tracking it down. See [BENCHMARKS.md](docs/BENCHMARKS.md).
+RAM free) on 2026-12-09. **Best run** = best single run during development. The best runs were on an idle laptop; the medians were taken
+while the same laptop was busy with other work (about 26 GB of RAM in use before the model loaded) and running hot.
+The gap shows up on the unmodified `max-speed` engine too, so it comes from the machine's load, not from the recipe.
+**Close other apps before running it.** See [BENCHMARKS.md](docs/BENCHMARKS.md).
 
 Benchmark your own machine (stop the server first):
 
