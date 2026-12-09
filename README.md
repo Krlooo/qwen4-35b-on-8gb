@@ -3,7 +3,7 @@
 # qwen4-35b-on-8gb
 
 **Qwen4-35B-A3B (Q4_K_M, uncensored) on a laptop with an 8 GB GPU.**
-15 to 23 tok/s with Q4_K_M, 32 to 41 tok/s with IQ4_XS. No cloud.
+Up to 23.5 tok/s with Q4_K_M and 41 tok/s with IQ4_XS. No cloud.
 
 ![GPU](https://img.shields.io/badge/GPU-RTX_5050_Laptop_8GB-76B900?logo=nvidia&logoColor=white)
 ![RAM](https://img.shields.io/badge/RAM-32GB-blue)
@@ -99,7 +99,7 @@ python recipe.py bench --profile fast
 | Day 2 | PolyStrata + DFlash2 drafter + BasinKV tuning (UD-IQ4_XS) | **41.2** |
 | Day 3 | switch to **Q4_K_M** for quality, stock engine + embedded MTP | 23.1 |
 | | + our AVX-VNNI kernels and PLE cache | **27.5** |
-| Day 4 | + MTP-1207, Tree-MTP, MiniMax-style lookahead, EcoSpec, Loop-Epoch Pinning (low-RAM session) | 16.5 → **23.5** (T=1) |
+| Day 4 | + MTP-1207, Tree-MTP, MiniMax-style lookahead, EcoSpec, Loop-Epoch Pinning (4K test context) | 16.5 → **23.5** (T=1) |
 | | Loop4-HC T=3 in the same session | 13.2 → **18.5** (T=3) |
 
 The full story, with every experiment that failed: [BENCHMARKS.md](docs/BENCHMARKS.md) and [OPTIMIZATIONS.md](docs/OPTIMIZATIONS.md).
