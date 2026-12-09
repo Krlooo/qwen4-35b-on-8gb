@@ -34,6 +34,18 @@ against 31 to 39 ms in the development runs. The laptop was on AC power with the
 GPU reported a 50 W power cap (75 W max) and 80 to 83 C during a request. The likely culprit is the laptop's own
 performance / thermal mode, and we are checking it. If your laptop has a vendor "Performance" mode, use it.
 
+What we ruled out:
+- **Power plan**: same vendor performance mode as during development, AC power, Windows plan at 100% CPU.
+- **cuBLAS version**: `recipe.py` ships cuBLAS 13.0.2 from NVIDIA's wheel; development used the CUDA Toolkit's
+  13.0.0. An alternating A/B on `max-speed` gave 31.08 / 26.44 (wheel) vs 29.99 / 28.89 (toolkit) tok/s: no
+  consistent difference. Speed did fall from run to run, which points at heat.
+- **Our release build**: an alternating A/B of the development binary and the Releases binary gave 11.49 / 9.15 vs
+  11.29 / 13.18 tok/s (`fast`): the same within noise.
+
+**Heat is the biggest variable.** That last A/B ran right after a long compile, with the GPU at 77 to 80 C at idle:
+the same binary and config that gave a 15.41 tok/s median an hour earlier gave 9 to 13. On a laptop, let it cool
+down, keep the vents clear (a cooling pad helps) and benchmark from a cold start.
+
 ## The whole journey
 
 How we got from "does a 35B model even load on 8 GB?" to the profiles above. Every row is a measured single run.

@@ -31,7 +31,7 @@ PLAT = "windows" if IS_WIN else "linux"
 EXE = ".exe" if IS_WIN else ""
 
 # This repo's GitHub release: patched engine build (Windows) and the MTP-1207 GGUF.
-RECIPE_REPO = "OWNER/qwen4-35b-on-8gb"
+RECIPE_REPO = "Krlooo/qwen4-35b-on-8gb"
 RECIPE_TAG = "v0.1.0"
 RECIPE_RELEASE = f"https://github.com/{RECIPE_REPO}/releases/download/{RECIPE_TAG}"
 
@@ -68,7 +68,7 @@ ARCHIVES = {
         "linux": [(f"{GH_POLY}/strata-poly-linux-x64-cuda13-7c16e2d38bef8f3b.tar.gz", "polystrata-poly12.tar.gz", 92154259)],
     },
     "poly-rtx5050": {
-        "windows": [(f"{RECIPE_RELEASE}/strata-poly-rtx5050-windows-x64.zip", "strata-poly-rtx5050.zip", 0)],
+        "windows": [(f"{RECIPE_RELEASE}/strata-poly-rtx5050-windows-x64.zip", "strata-poly-rtx5050.zip", 43628523)],
         "linux": [],  # no prebuilt Linux binary yet: build it from source (docs/BUILD.md)
     },
     # PolyStrata binaries import cuBLAS 13 but do not ship it. Same source as PolyStrata's own installer:
@@ -107,7 +107,7 @@ MODELS = {
               "models/pi-lora/adapter_model.safetensors", 410152),
              (f"{HF}/AtomicChat/Qwen4-35B-A3B-Pi-LoRA/resolve/{REV['lora']}/adapter_config.json",
               "models/pi-lora/adapter_config.json", 1169)],
-    "mtp": [(f"{RECIPE_RELEASE}/qwen4-mtp-1207-q4_0.gguf", "models/mtp-1207/qwen4-mtp-1207-q4_0.gguf", 0)],
+    "mtp": [(f"{RECIPE_RELEASE}/qwen4-mtp-1207-q4_0.gguf", "models/mtp-1207/qwen4-mtp-1207-q4_0.gguf", 512517088)],
     "dflash2": [(f"{HF}/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/{REV['dflash2']}/model.safetensors",
                  "models/dflash2-qwen4/model.safetensors", 790326352),
                 (f"{HF}/RadixArk/Qwen4-35B-A3B-Dflash2/resolve/{REV['dflash2']}/config.json",

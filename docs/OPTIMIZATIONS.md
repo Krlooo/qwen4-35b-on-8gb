@@ -38,7 +38,9 @@ back to back on the same setup.
 - **What**: Qwen quietly updated the model's multi-token-prediction (MTP) head on Hugging Face ("Update MTP weights
   (1207)", 2026-12-08). We extract just that head from the official BF16 weights
   ([`tools/build_mtp_1207_gguf.py`](../tools/build_mtp_1207_gguf.py)), store its experts as Q4_0
-  ([`tools/q8_to_q4_mtp.py`](../tools/q8_to_q4_mtp.py)), and load it with `--draft-model`. Tree-MTP drafts the top-2
+  ([`tools/q8_to_q4_mtp.py`](../tools/q8_to_q4_mtp.py)), and load it with `--draft-model`. The build is reproducible:
+  running both scripts against the pinned commit gives byte-identical files (Q4_0 SHA-256
+  `ceaac3174b2701e4b8f65280e9224cc1b1e144b6c56fb25ffd96987945a1b5ea`), the same file published in Releases. Tree-MTP drafts the top-2
   candidates at each step instead of a single chain.
 - **Why**: the MTP head guesses the next few tokens cheaply, and the big model checks them all in one pass. Better
   guesses mean more tokens per pass.

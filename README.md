@@ -52,7 +52,7 @@ You need [Python 3.9+](https://www.python.org/downloads/) (Windows: `winget inst
 No pip packages.
 
 ```bash
-git clone https://github.com/OWNER/qwen4-35b-on-8gb
+git clone https://github.com/Krlooo/qwen4-35b-on-8gb
 cd qwen4-35b-on-8gb
 python recipe.py setup      # checks your machine, downloads ~40 GB (resumable), writes the configs
 python recipe.py run        # starts the server on http://127.0.0.1:8080/v1

@@ -41,7 +41,9 @@ Another server (llama.cpp, Ollama, LM Studio, an earlier run) is listening. Stop
 2. **SSD.** Run it from an NVMe SSD, not a SATA SSD, an HDD or a USB drive.
 3. **Power mode.** Plug the laptop in and use the "Best performance" power mode; on battery the GPU and CPU
    are throttled hard.
-4. **First run.** The first minutes are slower while the OS page cache warms up and the expert profile adapts.
+4. **Heat.** A hot laptop can lose 30 to 40% here: the same config ran at 15.4 tok/s cold and 9 to 13 after a
+   long compile. Keep the vents clear, use a cooling pad, and benchmark from a cold start.
+5. **First run.** The first minutes are slower while the OS page cache warms up and the expert profile adapts.
 
 ## Slow follow-up turns
 
