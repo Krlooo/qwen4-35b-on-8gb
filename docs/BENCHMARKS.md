@@ -15,8 +15,8 @@ Read the [method notes](#method) before comparing numbers: they swing a lot with
 
 ## Current profiles
 
-Decode speed (tokens generated per second), single user, laptop with nothing else open. Best single run of each
-stack during development; the rows come from [the whole journey](#the-whole-journey) below.
+Decode speed (tokens generated per second), single user. Best single run of each stack during
+development, with other apps open on the laptop; the rows come from [the whole journey](#the-whole-journey) below.
 
 | Profile | Model | Decode tok/s | Context during the run | Date |
 |---|---|---:|---:|---|
@@ -25,10 +25,10 @@ stack during development; the rows come from [the whole journey](#the-whole-jour
 | `quality` | AD-Q4_K_M, T=3 | **18.50** | 4,096 test context (shipped: 131,072) | 2026-12-08 |
 | `easy` | UD-IQ4_XS | **21.19** | 409,600 (as shipped) | 2026-12-05 |
 
-## Under load: 3-run medians
+## Reproducible: 3-run medians with `recipe.py bench`
 
 Measured with `python recipe.py bench` (3 runs x 128 new tokens, 19-token prompt, each run a fresh engine start,
-configs exactly as shipped) on 2026-12-09, **while the laptop was busy with other work**.
+configs exactly as shipped) on 2026-12-09, with other work running on the laptop.
 
 | Profile | Model | Runs (tok/s) | **Median** | Free RAM | VRAM expert hits | CPU experts | Drafts accepted |
 |---|---|---|---:|---:|---:|---:|---:|
@@ -36,16 +36,21 @@ configs exactly as shipped) on 2026-12-09, **while the laptop was busy with othe
 | `fast` | AD-Q4_K_M | 15.41 / 14.45 / 15.72 | **15.41** | 15.5 to 16.9 GiB | 51 to 52% | 53 to 57 ms/tok | 61 to 79% |
 | `quality` | AD-Q4_K_M, T=3 | 14.91 / 14.50 / 13.69 | **14.50** | 15.7 to 16.7 GiB | 62% | 55 to 57 ms/tok | 74 to 83% |
 
-### Why these are lower than the idle runs
+### Why the medians are lower than the best runs
 
-The best single runs during development were 41.18 (`max-speed`), 23.54 (`fast`) and 18.50 (`quality`). Today's
-medians are 23 to 35% lower **for every profile, including the unmodified `max-speed` engine**, so the cause is the
-machine, not the recipe. The engine's own counters point at the CPU: CPU expert time per token is about 55 ms today
-against 31 to 39 ms in the development runs. The laptop was on AC power with the Windows plan at 100% CPU; the
-GPU reported a 50 W power cap (75 W max) and 80 to 83 C during a request. The cause is load: the development runs were on an idle laptop, while these medians were taken with
-the laptop doing other work in parallel (26.4 GB of RAM in use before the model loaded, other processes competing
-for the CPU, and the GPU already warm). Experts that miss VRAM run on the CPU and stream from RAM and SSD, so this
-recipe is very sensitive to both. **Close other apps, browsers and IDEs included, before running it.**
+Today's medians are 23 to 35% below the development runs. Neither set was taken on an idle laptop, and we have not
+isolated a single cause, but the data narrows it down:
+
+- **Not free RAM.** The 23.54 `fast` run had only 4.5 to 6 GiB free; today's 15.41 median had about 16 GiB free.
+- **Context size, for `fast` and `quality`.** The development runs used a 4,096 test context; the bench uses the
+  shipped 131,072. A bigger KV cache leaves less VRAM for the expert pool (51% VRAM expert hits today for `fast`).
+  The shipped figure is the one in the medians table.
+- **Machine load and heat, for all profiles.** `max-speed` ran at the same 409,600 context both times and still
+  dropped from 41.18 to 31.84. The engine's counters point at the CPU: CPU expert time per token was about 55 ms
+  today against 31 to 39 ms in the development runs, with other work running in parallel and the GPU at 80 to 83 C
+  during requests.
+
+**Close other apps, browsers and IDEs included, before running it.**
 
 What we ruled out:
 - **Power plan** (not the cause): same vendor performance mode as during development, AC power, Windows plan at 100% CPU.

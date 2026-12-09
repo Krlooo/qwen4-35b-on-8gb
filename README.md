@@ -71,18 +71,19 @@ Any OpenAI-compatible client works: point it at `http://127.0.0.1:8080/v1` with 
 
 Pick one with `--profile` on both `setup` and `run`.
 
-| Profile | Model | Engine | Context | **Decode tok/s** | Under load | Changes outputs? | Needs |
+| Profile | Model | Engine | Context | **Decode tok/s** | `recipe.py bench` | Changes outputs? | Needs |
 |---|---|---|---:|---:|---:|---|---|
 | **`quality`** (default) | AD-Q4_K_M + Loop4-HC T=3 + Pi-LoRA | patched PolyStrata + MTP-1207 | 128K | **18.5**\* | 14.5 | yes: loop + LoRA, on purpose | Windows binary in Releases, or [build it](docs/BUILD.md) |
 | **`fast`** | AD-Q4_K_M + Pi-LoRA | patched PolyStrata + MTP-1207 | 128K | **23.5**\* | 15.4 | LoRA only | same |
 | **`max-speed`** | UD-IQ4_XS | stock PolyStrata poly.12 + DFlash2 | 400K | **41.2** | 31.8 | no | official binaries only |
 | **`easy`** | UD-IQ4_XS | stock llama.cpp | 400K | **21.2** | | no | official binaries only |
 
-**Decode tok/s**: single runs during development, laptop with nothing else open.
+**Decode tok/s**: best single run of each stack during development.
 \* measured with a 4K test context; the shipped config serves 128K.
-**Under load**: median of 3 runs of `python recipe.py bench`, taken while the laptop was busy with other work
-(about 26 GB of RAM in use before the model loaded). Experts that miss VRAM run on the CPU and stream from RAM and
-SSD, so **close other apps before running it**. See [BENCHMARKS.md](docs/BENCHMARKS.md).
+**`recipe.py bench`**: median of 3 runs with the configs exactly as shipped, on 2026-12-09.
+Both sets were taken with other apps open on the laptop, so expect your numbers to move with what else is running.
+Experts that miss VRAM run on the CPU and stream from RAM and SSD: **close other apps before running it**.
+See [BENCHMARKS.md](docs/BENCHMARKS.md).
 
 Benchmark your own machine (stop the server first):
 
