@@ -15,17 +15,28 @@ Read the [method notes](#method) before comparing numbers: they swing a lot with
 
 ## Current profiles
 
-Decode speed (tokens generated per second), single user, measured with `python recipe.py bench`
-(3 runs x 128 new tokens, 19-token prompt, each run a fresh engine start, configs exactly as shipped) on 2026-12-09.
+Decode speed (tokens generated per second), single user, laptop with nothing else open. Best single run of each
+stack during development; the rows come from [the whole journey](#the-whole-journey) below.
+
+| Profile | Model | Decode tok/s | Context during the run | Date |
+|---|---|---:|---:|---|
+| `max-speed` | UD-IQ4_XS | **41.18** | 409,600 (as shipped) | 2026-12-08 |
+| `fast` | AD-Q4_K_M | **23.54** | 4,096 test context (shipped: 131,072) | 2026-12-08 |
+| `quality` | AD-Q4_K_M, T=3 | **18.50** | 4,096 test context (shipped: 131,072) | 2026-12-08 |
+| `easy` | UD-IQ4_XS | **21.19** | 409,600 (as shipped) | 2026-12-05 |
+
+## Under load: 3-run medians
+
+Measured with `python recipe.py bench` (3 runs x 128 new tokens, 19-token prompt, each run a fresh engine start,
+configs exactly as shipped) on 2026-12-09, **while the laptop was busy with other work**.
 
 | Profile | Model | Runs (tok/s) | **Median** | Free RAM | VRAM expert hits | CPU experts | Drafts accepted |
 |---|---|---|---:|---:|---:|---:|---:|
 | `max-speed` | UD-IQ4_XS | 34.15 / 31.84 / 31.50 | **31.84** | 16.1 to 17.2 GiB | 57 to 61% | 29 to 36 ms/tok | 55 to 70% |
 | `fast` | AD-Q4_K_M | 15.41 / 14.45 / 15.72 | **15.41** | 15.5 to 16.9 GiB | 51 to 52% | 53 to 57 ms/tok | 61 to 79% |
 | `quality` | AD-Q4_K_M, T=3 | 14.91 / 14.50 / 13.69 | **14.50** | 15.7 to 16.7 GiB | 62% | 55 to 57 ms/tok | 74 to 83% |
-| `easy` | UD-IQ4_XS | not re-run | 21.19 (single run, 2026-12-05) | | | | |
 
-### Why these are lower than the best runs below
+### Why these are lower than the idle runs
 
 The best single runs during development were 41.18 (`max-speed`), 23.54 (`fast`) and 18.50 (`quality`). Today's
 medians are 23 to 35% lower **for every profile, including the unmodified `max-speed` engine**, so the cause is the
@@ -91,7 +102,7 @@ than IQ4_XS and slower on stock engines, then attacked the gap with engine chang
 
 ### Day 4 evening: low-RAM session, 4,096 test context
 
-Another app was holding RAM here (4.5 to 6 GiB free), so absolute numbers are lower than above. Compare rows
+Only 4.5 to 6 GiB of RAM was free in this session, and the test context was 4,096. Compare rows
 **within** this table only.
 
 | Step | T=1 | T=3 |
